@@ -73,6 +73,7 @@ class RhythmMark:
     rest: bool = False
     confidence: float = 1.0     # the stem's / rest's measured confidence (WP5b edits low-confidence marks first)
     fixed: bool = False         # from the ring / long-note rules (§4.4): WP5b never edits it
+    staff: bool = False         # read from the standard staff above the TAB (WP5c), not from TAB rhythm marks
 
 
 @dataclass
@@ -103,6 +104,8 @@ class RawBar:
     unexplained: list[float]    # x of marks in the staff no rule explains
     restored: bool = False      # a dropped narrow segment that holds notes (architecture §4.2)
     span: int | None = None     # printed bars it was resolved as (rhythm.to_bars); None = not resolved yet
+    staff_missing: list[float] = field(default_factory=list)   # x of note columns the standard staff did not give
+    held_voice: bool = False    # a longer note of another voice is held under a column (written up to the next onset)
 
 
 @dataclass
@@ -128,12 +131,17 @@ class SystemRead:
         return where(self.page, self.t, x, line, self.work_scale, self.index)
 
 
+def clock(t: float) -> str:
+    """mm:ss.s of a time in seconds (rounded to 0.1 s first, so 179.96 s is 03:00.0, qa-glyph F-5c-a)."""
+    m, sec = divmod(round(t, 1), 60)
+    return f"{int(m):02d}:{sec:04.1f}"
+
+
 def where(page: int, t: float, x: float, line: int | None = None, scale: float = 1.0, system: int = 0) -> str:
     """Location text for warnings: page, time in the video, system (when not the page's first; 'Notes to check' needs
     it to find the bar, cr-wp7 M3), string, x (marked as working pixels when the frames were downscaled by
     `scale` != 1, ADR 0006)."""
-    m, sec = divmod(t, 60)
-    text = f"page {page + 1} @ {int(m):02d}:{sec:04.1f}"
+    text = f"page {page + 1} @ {clock(t)}"
     if system:
         text += f", system {system + 1}"
     if line is not None:

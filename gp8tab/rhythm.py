@@ -36,6 +36,12 @@ def bar_length(meter: tuple[int, int]) -> int:
     return meter[0] * 32 // meter[1]
 
 
+def staff_marked(raw: RawBar) -> bool:
+    """The bar's durations come from the standard staff (WP5c): its only outcomes are an exact sum (source 'staff') or
+    the spacing path - never a solver edit nor a meter change (cr-wp5c M2); its other events count in the sum."""
+    return any(e.mark is not None and e.mark.staff for e in raw.events)
+
+
 def mark_length(mark: RhythmMark | None, bar_len: float) -> float | None:
     """32nds of a printed mark (an undotted whole note or rest fills the bar; a dotted whole is 48, a 12/8 bar);
     None if unreadable."""
@@ -249,6 +255,8 @@ def to_bars(raw: RawBar, meter: tuple[int, int], u: float | None, bar_no: int, a
         log.warning("[rhythm] %s: %s", where, text)
     elif plan.source == "empty":
         log.info("%s: bar empty: whole-bar rest", where)
+    if plan.source == "marks" and staff_marked(raw):
+        plan.source = "staff"           # durations read from the standard staff (WP5c), not estimated
     return _beats(raw, plan, plan.meter or meter, span, where)
 
 
@@ -265,6 +273,11 @@ def _resolve(raw: RawBar, bar_len: int, total: int, u: float | None, pads: tuple
     if not known:
         return _spacing(raw, total, grid, free, "no readable marks; durations estimated from spacing",
                         prefer, held)
+    if staff_marked(raw) and (len(known) < len(lengths) or sum(known) != total):
+        # standard-staff durations (WP5c) are the shortest head per column: a rest or a missed head in another voice
+        # makes them sum wrong; that is a misreading, never a meter change - the bar is resolved by spacing
+        return _spacing(raw, total, grid, free, f"durations from the standard staff sum to {sum(known) / 2:g}/16, "
+                        f"not {total / 2:g}/16; durations estimated from spacing", prefer, held)
     unit = u / 2 if u is not None else None                                        # px per 32nd
     tail = (raw.x1 - pads[1]) if pads else None
     if len(known) == len(lengths):

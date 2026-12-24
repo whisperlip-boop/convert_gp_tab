@@ -682,3 +682,37 @@ def test_split_parts_keep_the_held_meter() -> None:
     bars = rhythm.to_bars(raw, (12, 8), None, 7, AT, span=2, cuts=[600.0], grid=50.0, free_meter=True, held=True)
     assert [b.time_sig for b in bars] == [(12, 8), (12, 8)] and all(_sum32(b) == 48 for b in bars)
     assert {b.value for bar in bars for b in bar.beats} == {8}
+
+
+def test_staff_durations_that_do_not_fill_the_bar_fall_back_to_spacing(caplog) -> None:
+    """WP5c: durations from the standard staff are the shortest head per column; a rest in another voice (interstellar
+    p18: a 16th rest over a bass quarter) makes them sum wrong. Such a bar is never a meter change (that rule is for
+    printed TAB rhythm): it takes the spacing path under the held meter, its WARNING naming the sum."""
+    events = [_ev(50 * k + 25, None, fret=k % 5) for k in range(12)]
+    for e, v in zip(events, [4] + [16] * 11):
+        e.mark = RhythmMark(v, staff=True)
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        bars = rhythm.to_bars(_bar(events, x1=600), (12, 8), None, 7, AT, grid=50.0, free_meter=True, held=True)
+    text = _rhythm_warnings(caplog)
+    assert bars[0].time_sig == (12, 8) and bars[0].source == "spacing" and _sum32(bars[0]) == 48
+    assert len(text) == 1 and "durations from the standard staff sum to 15/16, not 24/16" in text[0]
+
+
+@pytest.mark.parametrize("values", [[8, 8, 8], [4, 4, 4]])
+def test_a_staff_bar_with_a_tab_rest_is_only_staff_or_spacing(values, caplog) -> None:
+    """cr-wp5c M2: a bar with staff marks has two outcomes only - its events (a TAB rest included) sum exactly to the
+    bar ('staff') or it is resolved by spacing; never a solver-inserted rest nor a meter change."""
+    events = [_ev(100 * k + 50, None, fret=3) for k in range(len(values))]
+    for e, v in zip(events, values):
+        e.mark = RhythmMark(v, staff=True)
+    events.append(_ev(100 * len(values) + 50, 4, kind="rest"))
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        bars = rhythm.to_bars(_bar(events, x1=100 * len(events)), (3, 4), None, 7, AT, grid=50.0, free_meter=True,
+                              held=True)
+    assert bars[0].source == "spacing" and bars[0].time_sig == (3, 4)
+    assert not [m for m in _rhythm_warnings(caplog) if "meter change" in m or "rest inserted" in m]
+
+
+def test_a_bar_of_tab_rests_only_is_not_a_staff_bar() -> None:
+    events = [_ev(100, 1, kind="rest")]
+    assert rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)[0].source == "marks"

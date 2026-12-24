@@ -47,7 +47,8 @@ distributed.
 
 - Fret numbers on the six strings, including two-digit frets, muted notes (X) and ties written as `(n)`.
 - Note durations from the rhythm marks under or over the TAB (stems, beams, flags, dots, rests, strum slashes);
-  without rhythm marks, from the spacing of the notes (estimated, and reported).
+  without them, from a standard (5-line) staff above the TAB when there is one, else from the spacing of the notes
+  (estimated, and reported).
 - Chord names above the TAB and pick-stroke marks (down / up).
 - Time signatures printed on the TAB, tempo and capo written in the video's text, page repeats shown by the video.
 - Notes drawn inside a ring (long notes) by the ring rules.
@@ -64,9 +65,12 @@ distributed.
 
 ## Known limitations
 
-- Without rhythm marks, durations come from note spacing: bar lengths are right, but values inside a bar can be
-  uneven where the print has equal notes.
+- Without rhythm marks on the TAB, durations come from a standard staff above it when there is one (the shortest
+  note above each TAB column; a longer note held in another voice ends at the next onset). Where the staff cannot be
+  read - for example a rest in another voice - the bar's durations come from note spacing: bar lengths are right,
+  but values inside the bar can be uneven where the print has equal notes. Each such bar is listed to check.
 - A tie into a strum slash is written as a new strike.
+- Held bass notes under a moving melody are written short (up to the next note).
 - "D.S." or "D.C." can be read as an uncertain chord name when its period is not detected.
 - Some tuning texts are not read, so the tuning notice may not appear.
 - Time signatures and tempo text in unusual fonts may not be read; pick-stroke marks are only partly found on videos

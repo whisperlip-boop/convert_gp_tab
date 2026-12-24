@@ -427,14 +427,18 @@ def test_fixture_rhythm_compare_exact_and_differences() -> None:
 
 
 def test_fixture_rhythm_compare_skips_unscored_events() -> None:
-    """Events without TAB rhythm (rhythm_src not tab_stems, dur null) or marked uncertain align but are not scored."""
+    """Events without a read rhythm (rhythm_src neither tab_stems nor std_staff, dur null) or marked uncertain align
+    but are not scored; std_staff events are scored since WP5c (interstellar's durations from the standard staff)."""
     page = {"bars": [{"events": [_fx_event("notes", None, "---3--"), {**_fx_event("notes", 4, "---5--"),
-                                                                      "rhythm_src": "std_staff"},
+                                                                      "rhythm_src": None},
                                  {**_fx_event("notes", 2, "---7--"), "uncertain": "note"}]}]}
     bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_raw(100, "notes", None), _raw(200, "notes", 8),
                                                 _raw(300, "notes", 16)], [], [])]
     assert fixture_cmp.compare_rhythm(fixture_cmp.expected_rhythm(page), fixture_cmp.got_rhythm(bars, 16),
                                       "t=1") == []
+    page["bars"][0]["events"][1]["rhythm_src"] = "std_staff"
+    assert len(fixture_cmp.compare_rhythm(fixture_cmp.expected_rhythm(page), fixture_cmp.got_rhythm(bars, 16),
+                                          "t=1")) == 1
     # an uncertain event read as another kind in its place (dream t=105: slash-shaped head on a tie stem)
     page = {"bars": [{"events": [{**_fx_event("tie", 2), "uncertain": "slash-shaped head"}, _fx_event("rest", 8)]}]}
     bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_raw(100, "slash", 8), _raw(300, "rest", 2)], [], [])]

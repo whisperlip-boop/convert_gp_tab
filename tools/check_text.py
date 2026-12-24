@@ -176,8 +176,7 @@ def _meta(key: str, fx: dict) -> annotations.MetaText:
     cap.release()
 
     def clock(frame: int) -> str:
-        m, sec = divmod(frame / scan.fps, 60)
-        return f"{int(m):02d}:{sec:04.1f}"
+        return recognize.clock(frame / scan.fps)
 
     where = ([f"screen @ {clock(sc.first_frame)}" for sc in scan.screens]
              + [f"page {p.index + 1} @ {clock(p.first_frame)}" for p in pages]

@@ -214,7 +214,8 @@ def main(argv: list[str] | None = None) -> int:
           f"[rhythm] WARNINGs {sum('[rhythm]' in m for m in warnings.messages)}  (recognised pages, no repeats)")
     sources = collections.Counter(bar.source for bar in score.bars)
     per_bar = collections.Counter(m.split(" (")[0] for m in warnings.messages if m.startswith("[rhythm] Bar "))
-    print(f"rhythm resolution: from marks {sources['marks']}, solver-corrected {sources['solved']}, spacing "
+    print(f"rhythm resolution: from marks {sources['marks']}, from the standard staff {sources['staff']}, "
+          f"solver-corrected {sources['solved']}, spacing "
           f"{sources['spacing']}, empty {sources['empty']}; bars with more than one bar-level [rhythm] WARNING "
           f"{sum(n > 1 for n in per_bar.values())}; split by position "
           f"{sum('split by position' in m for m in warnings.messages)}")

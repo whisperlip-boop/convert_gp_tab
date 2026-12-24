@@ -148,10 +148,10 @@ DOT_FACTOR = {0: 1.0, 1: 1.5, 2: 1.75}
 
 def expected_rhythm(page: dict, spans: list[int] | None = None) -> list[tuple]:
     """(bar index, kind, duration in 16ths, muted, scored) of every fixture event in reading order. Only events with
-    TAB rhythm (rhythm_src "tab_stems", a duration, the event not uncertain) are scored; the others take part in the
-    alignment."""
+    a read rhythm (rhythm_src "tab_stems", or "std_staff" since WP5c; a duration, the event not uncertain) are scored;
+    the others take part in the alignment."""
     out = [(k, e["kind"], e.get("dur"), bool(e.get("muted")),
-            e.get("rhythm_src") == "tab_stems" and e.get("dur") is not None and "uncertain" not in e)
+            e.get("rhythm_src") in ("tab_stems", "std_staff") and e.get("dur") is not None and "uncertain" not in e)
            for k, bar in enumerate(page["bars"]) for e in bar["events"]]
     return collapse(out, spans) if spans else out
 

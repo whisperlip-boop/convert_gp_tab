@@ -177,20 +177,23 @@ def _without_lines(mask: np.ndarray, s: float) -> np.ndarray:
     return (u > 0) & (lines == 0)
 
 
-def _beams(mask: np.ndarray, x: float, cw: int, tip: int, s: float) -> int:
-    """Beams/flags: separate horizontal ink runs >= BEAM_MIN_S thick touching the stem within BEAM_REACH_S of its tip,
-    counted on each side; the larger count wins (ADR 0004 §1)."""
+def _beams(mask: np.ndarray, x: float, cw: int, tip: int, s: float, reach_s: float = layout.BEAM_REACH_S,
+           strip_s: float = layout.BEAM_STRIP_S, fill: float = layout.BEAM_FILL,
+           min_s: float = layout.BEAM_MIN_S) -> int:
+    """Beams/flags: separate horizontal ink runs >= min_s thick touching the stem within reach_s of its tip, counted
+    on each side; the larger count wins (ADR 0004 §1). The standard staff reads with its own spacing and constants
+    (WP5c)."""
     h, w = mask.shape
-    reach = int(round(layout.BEAM_REACH_S * s))
-    strip = max(2, int(round(layout.BEAM_STRIP_S * s)))
+    reach = int(round(reach_s * s))
+    strip = max(2, int(round(strip_s * s)))
     rows = slice(max(0, tip - reach), min(h, tip + 2))
     best = 0
     for lo, hi in ((int(x - cw / 2) - strip, int(x - cw / 2)), (int(x + cw / 2) + 1, int(x + cw / 2) + 1 + strip)):
         lo, hi = max(0, lo), min(w, hi)
         if hi - lo < 2:
             continue
-        filled = mask[rows, lo:hi].mean(axis=1) >= layout.BEAM_FILL
-        thick = layout.BEAM_MIN_S * s
+        filled = mask[rows, lo:hi].mean(axis=1) >= fill
+        thick = min_s * s
         runs = [b - a + 1 for a, b in _runs(filled)]
         best = max(best, sum(1 for r in runs if r >= thick))
     return best
@@ -502,6 +505,162 @@ def _crossing_marks(mask: np.ndarray, s: float) -> np.ndarray:
 def _runs(on: np.ndarray) -> list[tuple[int, int]]:
     d = np.diff(np.r_[0, on.astype(np.int8), 0])
     return list(zip(np.flatnonzero(d == 1).tolist(), (np.flatnonzero(d == -1) - 1).tolist()))
+
+
+@dataclass
+class Note:
+    """A notehead of the standard staff with its stem (WP5c)."""
+    x: float                     # head centre
+    y: float
+    up: bool                     # stem up (head at its bottom end)
+    filled: bool
+    beams: int
+    dots: int
+    value: int | None            # 2, 4, 8, 16, 32 (None = more beams than a 32nd)
+
+
+def read_notation(mask: np.ndarray, system: System) -> list[Note]:
+    """Noteheads with stems of the 5-line staff above a TAB system (architecture §4.4 standard-staff style, WP5c).
+    Durations only: the staff is never a note source. A stem is vertical ink >= NOTE_STEM_MIN_S tall in the notation
+    band; a head is looked for at both ends (left of an up-stem's bottom, right of a down-stem's top);
+    filled heads with 0 / 1 / 2 beams or flags at the tip are quarter / 8th / 16th, hollow heads with a stem halves;
+    a dot right of the head adds half. All sizes in the notation staff's own spacing.
+
+    Args:
+        mask: Ink mask of the page (bool), e.g. Page.ink.
+        system: A system with `notation` (top, bottom, spacing).
+
+    Returns:
+        The notes, in x order; [] without a 5-line staff.
+    """
+    if system.notation is None:
+        return []
+    top, _, sn = system.notation
+    h, w = mask.shape
+    r0, r1 = max(0, int(top - layout.NOTE_REACH_S * sn)), min(h, int(system.string_y[0] - layout.NOTE_TAB_GAP_S
+                                                                       * system.s))
+    x0, x1 = max(0, system.x0), min(w, system.x1 + 1)
+    band = mask[r0:r1, x0:x1].astype(np.uint8)
+    for a, b in system.barlines:                 # barline columns hold no stems
+        band[:, max(0, a - x0 - 2):max(0, b - x0 + 3)] = 0
+    vertical = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((ink.odd(layout.NOTE_STEM_MIN_S * sn), 1), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(vertical, connectivity=8)
+    # without long horizontal runs (staff and ledger lines, beams) a head is a blob beside its stem end; a beam end
+    # leaves nothing there and a flag reaches less far (cr-wp5c M1: the tip is never read as a hollow head)
+    u = mask.astype(np.uint8)
+    runs = cv2.morphologyEx(u, cv2.MORPH_OPEN, np.ones((1, ink.odd(layout.NOTE_RUN_REMOVE_S * sn)), np.uint8))
+    short = (u > 0) & (runs == 0)
+    out = []
+    for k in range(1, n):
+        cx, cy, cw, ch, _ = stats[k]
+        if cw > layout.NOTE_STEM_MAX_W_S * sn:
+            continue
+        x, a, b = cx + x0 + (cw - 1) / 2, cy + r0, cy + ch - 1 + r0
+        # either end may carry a head (an up-stem's bottom, a down-stem's top); a beam's ink at the other end must
+        # not decide it, so each end with head ink is read (a spurious one finds no TAB column or a longer value)
+        for up, end, side in ((True, b, -1), (False, a, 1)):
+            if (_head_fill(mask, x, end, sn, side) < layout.NOTE_HEAD_MIN_FILL
+                    or not _head_extent(short, x, cw, end, sn, side)):
+                continue
+            hx, hy = x + side * layout.NOTE_HEAD_DX_S * sn, end
+            filled = _centre_fill(mask, hx, hy, sn) >= layout.NOTE_FILLED
+            flipped = mask[::-1] if up else mask
+            tip = h - 1 - a if up else b
+            beams = _beams(flipped, x, cw, tip, sn, layout.NOTE_BEAM_REACH_S, layout.NOTE_BEAM_STRIP_S,
+                           layout.NOTE_BEAM_FILL, layout.NOTE_BEAM_MIN_S)
+            value = VALUES.get(beams) if filled else 2
+            out.append(Note(hx, hy, up, filled, beams, _note_dot(mask, hx, hy, sn), value))
+    out.sort(key=lambda nt: nt.x)
+    log.debug("Standard staff: %d notes", len(out))
+    return out
+
+
+def _head_extent(short: np.ndarray, x: float, cw: int, y: float, sn: float, side: int) -> bool:
+    """Ink beside the stem end (rows within NOTE_HEAD_ROWS_S, long runs removed) reaches as far as a head does."""
+    h, w = short.shape
+    rows = slice(max(0, int(y - layout.NOTE_HEAD_ROWS_S * sn)), min(h, int(y + layout.NOTE_HEAD_ROWS_S * sn) + 1))
+    edge = int(np.ceil(x + cw / 2)) if side > 0 else int(x - cw / 2)
+    far = int(layout.NOTE_HEAD_EXTENT_S[1] * sn * 1.6)
+    cols = short[rows, edge:min(w, edge + far)] if side > 0 else short[rows, max(0, edge - far):edge][:, ::-1]
+    on = cols.any(axis=0)
+    gap = max(2, int(round(layout.NOTE_HEAD_GAP_S * sn)))
+    reach, empty = 0, 0
+    for k, filled in enumerate(on):     # ink contiguous from the stem (a dot beyond a gap is not the head)
+        if filled:
+            reach, empty = k + 1, 0
+        else:
+            empty += 1
+            if empty >= gap and reach:
+                break
+    return layout.NOTE_HEAD_EXTENT_S[0] * sn <= reach <= layout.NOTE_HEAD_EXTENT_S[1] * sn
+
+
+def _head_fill(mask: np.ndarray, x: float, y: float, sn: float, side: int) -> float:
+    """Ink share of the head box beside a stem end (side -1 left, +1 right)."""
+    hw, hh = int(layout.NOTE_HEAD_BOX_S[0] * sn), int(layout.NOTE_HEAD_BOX_S[1] * sn)
+    xa = int(x - hw) if side < 0 else int(x + 1)
+    box = mask[max(0, int(y - hh / 2)):max(0, int(y + hh / 2)), max(0, xa):max(0, xa + hw)]
+    return float(box.mean()) if box.size else 0.0
+
+
+def _centre_fill(mask: np.ndarray, x: float, y: float, sn: float) -> float:
+    dx, dy = layout.NOTE_CENTRE_S[0] * sn, layout.NOTE_CENTRE_S[1] * sn
+    box = mask[max(0, int(y - dy)):int(y + dy) + 1, max(0, int(x - dx)):int(x + dx) + 1]
+    return float(box.mean()) if box.size else 0.0
+
+
+def _note_dot(mask: np.ndarray, x: float, y: float, sn: float) -> int:
+    """An augmentation dot: a whole small component in the window right of the head (a clipped piece of a
+    neighbouring head is not one)."""
+    h, w = mask.shape
+    ya, yb = int(y - layout.NOTE_DOT_DY_S * sn), int(y + layout.NOTE_DOT_DY_S * sn)
+    xa, xb = int(x + layout.NOTE_DOT_DX_S[0] * sn), int(x + layout.NOTE_DOT_DX_S[1] * sn)
+    pad = int(sn)
+    oy, ox = max(0, ya - pad), max(0, xa - pad)
+    big = mask[oy:min(h, yb + pad), ox:min(w, xb + pad)].astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(big, connectivity=8)
+    lo, hi = layout.NOTE_DOT_SIZE_S[0] * sn, layout.NOTE_DOT_SIZE_S[1] * sn
+    for k in range(1, n):
+        bx, by, bw, bh, _ = stats[k]
+        bx, by = bx + ox, by + oy
+        if xa <= bx and bx + bw <= xb and ya <= by and by + bh <= yb and lo <= bw <= hi and lo <= bh <= hi:
+            return 1
+    return 0
+
+
+def notation_value(notes: list[Note], x: float, sn: float) -> tuple[int, int] | None:
+    """(value, dots) of the TAB column at x: the shortest of the heads above it (the event lasts until the next onset;
+    a longer note of another voice is held under it); None when no head with a readable value is there."""
+    near = _column(notes, x, sn)
+    if not near:
+        return None
+    best = min(near, key=lambda nt: DOT_FACTOR[nt.dots] / nt.value)
+    return best.value, best.dots
+
+
+def _column(notes: list[Note], x: float, sn: float) -> list[Note]:
+    return [nt for nt in notes if abs(nt.x - x) <= layout.NOTE_COLUMN_S * sn and nt.value is not None]
+
+
+def _held(notes: list[Note], x: float, sn: float) -> bool:
+    """A head of the column at x lasts longer than the column's shortest one (another voice is held under it)."""
+    lengths = {DOT_FACTOR[nt.dots] / nt.value for nt in _column(notes, x, sn)}
+    return len(lengths) > 1
+
+
+def mark_from_notation(bars: list, notes: list[Note], sn: float) -> None:
+    """Standard-staff marks for the TAB events of a video without TAB rhythm marks (WP5c): a bar whose every note
+    column has a staff value gets them (RhythmMark.staff); a bar with any column the staff does not give keeps no
+    marks - it resolves by spacing as before, never a mix - and records those x in `staff_missing`."""
+    for bar in bars:
+        events = [e for e in bar.events if e.kind == "notes"]
+        values = [notation_value(notes, e.x, sn) for e in events]
+        bar.staff_missing = [float(e.x) for e, v in zip(events, values) if v is None]
+        bar.held_voice = any(_held(notes, e.x, sn) for e in events)    # logged by the pipeline with its bar number
+        if not events or bar.staff_missing:
+            continue
+        for e, (value, dots) in zip(events, values):
+            e.mark = RhythmMark(value, dots, None, False, 1.0, False, staff=True)
 
 
 DOT_FACTOR = {0: 1.0, 1: 1.5, 2: 1.75}

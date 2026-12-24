@@ -560,3 +560,72 @@ def test_tempo_notice_only_when_the_tempo_comes_from_page_timing() -> None:
     meta = _meta(tempo=96.0)
     assert pipeline._timing_notices(pipeline._settings(pipeline.Options(), meta, 400)[0], ["n"]) == []
     assert pipeline._timing_notices(pipeline._settings(pipeline.Options(), _meta(), 400)[0], ["n"]) == ["n"]
+
+
+def _staff_marked(page: int, x0: int, values: list[int]) -> RawBar:
+    bar = _unmarked(page, x0, len(values))
+    for e, v in zip(bar.events, values):
+        e.mark = RhythmMark(v, staff=True)
+    return bar
+
+
+def test_staff_marked_bars_resolve_from_the_staff_and_a_gap_bar_by_spacing(caplog) -> None:
+    """WP5c: bars whose durations come from the standard staff resolve as marked bars with source 'staff' (not
+    estimated); a bar the staff could not read keeps the spacing path under the read meter, its WARNING naming the
+    unread x; the staff marks do not turn the video into a marked one for that path."""
+    page = _page(0, [(0, 150), (150, 300), (300, 900)])
+    a, b = _staff_marked(0, 0, [4, 4, 4]), _staff_marked(0, 150, [8, 8, 8, 8, 8, 8])
+    gap = _unmarked(0, 300, 12)
+    gap.staff_missing = [325.0]
+    for k, bar in enumerate((a, b, gap)):
+        bar.slot = k
+    text = pipeline._Text()
+    text.meters[(0, 0, 0)] = (3, 4)
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        bars = pipeline._resolve_rhythm([(page, [a, b, gap])], 1.0, text)
+    assert [bar.source for bar in bars] == ["staff", "staff", "spacing"]
+    assert [bar.time_sig for bar in bars] == [(3, 4)] * 3
+    assert [len(bar.beats) for bar in bars[:2]] == [3, 6]
+    warned = [r.getMessage() for r in caplog.records if "Bar 3 " in r.getMessage()]
+    assert len(warned) == 1 and "standard staff not read at x=325" in warned[0]
+
+
+def test_result_counts_bars_read_from_the_standard_staff() -> None:
+    """WP5c: bars with durations read from the standard staff are counted (not estimated) and named in the summary."""
+    from gp8tab.model import Bar, Beat, Note, Score
+    page = _page(0, [(0, 1600)])
+    bars = [Bar([Beat([Note(1, 3)], 1)], (4, 4), "staff"), Bar([Beat([Note(1, 3)], 1)], (4, 4), "spacing")]
+    run = pipeline._Run(SimpleNamespace(pages=[page]), [(page, [_raw(0, 0, 1600, [16])])], pipeline._Text(),
+                        pipeline.Setting(71, "page timing"), pipeline.Setting(0, "default"),
+                        pipeline.Setting((4, 4), "time signature"), [])
+    r = pipeline._result(Score("t", 71, (4, 4), bars), run, pipeline._Tally(), Path("o.gp"), Path("o.log"))
+    assert (r.staff_bars, r.estimated_bars) == (1, 1)
+    assert "1 bars with durations read from the standard staff" in pipeline.summary_lines(r)
+
+
+def test_one_notice_for_bars_with_a_held_lower_voice(caplog) -> None:
+    """Lead ruling (WP5c): one per-video notice, not a WARNING per bar; it counts only the bars whose durations are
+    written from the staff (a bar that fell back to spacing is not 'written up to the next onset' from the staff,
+    cr-wp5c), and each counted bar gets a located INFO line."""
+    page = _page(0, [(0, 1600)])
+    a, b, c = _raw(0, 0, 1600, [4]), _raw(0, 0, 1600, [4]), _raw(0, 0, 1600, [4])
+    a.held_voice = c.held_voice = True
+    text = pipeline._Text()
+    text.staff_raw = {id(a), id(b)}                 # c fell back to spacing
+    text.bar_of = {id(a): 3, id(b): 4, id(c): 5}
+    with caplog.at_level(logging.INFO, logger="gp8tab"):
+        notices = pipeline._held_voice_notices([(page, [a, b, c])], text)
+    assert notices == [
+        "At least 1 bars have a held lower voice (e.g. a bass dotted half); its notes are written up to the next "
+        "onset."]
+    held = [r.getMessage() for r in caplog.records if "held lower voice" in r.getMessage()]
+    assert held == ["Bar 3 (page 1 @ 00:00.0): a held lower voice; its notes are written up to the next onset"]
+    text.staff_raw = {id(b)}
+    assert pipeline._held_voice_notices([(page, [a, b, c])], text) == []
+
+
+def test_times_round_to_the_minute() -> None:
+    """qa-glyph F-5c-a: 179.96 s is 03:00.0, not 02:60.0 (seconds rounded before the minutes are taken)."""
+    from gp8tab import recognize
+    assert recognize.where(18, 179.96, 10) == "page 19 @ 03:00.0, x=10"
+    assert pipeline._clock(179.96) == "03:00.0" and pipeline._clock(59.94) == "00:59.9"

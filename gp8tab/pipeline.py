@@ -21,6 +21,7 @@ from .model import Bar, Note, Score
 log = logging.getLogger(__name__)
 
 Progress = Callable[[float, str], None]
+_clock = recognize.clock
 MAX_SKIPPED_PAGES = 0.10
 
 
@@ -69,6 +70,7 @@ class ConversionResult:
     notes_to_check: list[str]       # what to check in Guitar Pro, by bar (frets, chords, rhythm, jumps)
     notices: list[str]              # end-of-run notices (D8, small notation, clipped chord line, decode stopped)
     scan: video.VideoScan | None = field(default=None, repr=False)     # the page scan (tools and tests)
+    staff_bars: int = 0             # bars with durations read from the standard staff (WP5c)
 
     def __str__(self) -> str:
         return str(self.out_path)
@@ -251,6 +253,7 @@ def _assemble(title: str, scan: video.VideoScan, progress: Progress, options: Op
     _settle_late([page for page, _ in raw_pages], text, scan.fps, scale)
     text.clipped_uncertain = _clipped_uncertain(raw_pages, text)
     bars = _resolve_rhythm(raw_pages, scale, text)
+    text.notices += _held_voice_notices(raw_pages, text)
     bpm = page_bpm or layout.DEFAULT_BPM
     _check_wide_bars([page for page, _ in raw_pages], text.page_beats, bpm, text.wide, scale)
     _check_page_times([page for page, _ in raw_pages], text.page_beats, bpm, text.page_bars, scale)
@@ -304,9 +307,8 @@ def _notices(scan: video.VideoScan, meta: annotations.MetaText, text: "_Text") -
     out = list(scan.notices) + list(text.notices)
     profile = scan.profile
     if profile is not None and scan.frames_decoded and scan.frames_decoded < profile.frames - 1:
-        m, sec = divmod(scan.frames_decoded / profile.fps, 60)
-        out.append(f"The video could be read only up to {int(m):02d}:{sec:04.1f} ({scan.frames_decoded} of "
-                   f"{profile.frames} frames); notation after that point is missing.")
+        out.append(f"The video could be read only up to {_clock(scan.frames_decoded / profile.fps)} "
+                   f"({scan.frames_decoded} of {profile.frames} frames); notation after that point is missing.")
     if meta.tuning_text:
         line = next((e for e in meta.evidence if any(w in e.lower() for w in annotations.TUNING_WORDS)), None)
         out.append(f"Tuning text found in the video{f' ({line})' if line else ''}; the file is written in standard "
@@ -338,7 +340,8 @@ def _result(score: Score, run: _Run, tally: _Tally, out_path: Path, log_path: Pa
         sum(1 for bar in score.bars for b in bar.beats if b.chord and b.chord_uncertain), 0, run.text.dropped,
         run.text.arcs + sum(len(raw.unexplained) for _, raw in first),
         sum(1 for bar in score.bars if bar.source in ("solved", "spacing")),
-        _notes_to_check(tally.messages, run.raw_pages, run.text), list(run.notices), run.scan)
+        _notes_to_check(tally.messages, run.raw_pages, run.text), list(run.notices), run.scan,
+        sum(1 for bar in score.bars if bar.source == "staff"))
 
 
 def summary_lines(result: ConversionResult) -> list[str]:
@@ -353,6 +356,8 @@ def summary_lines(result: ConversionResult) -> list[str]:
         out.append(f"{result.uncertain_chords} uncertain chord names")
     if result.technique_marks:
         out.append(f"{result.technique_marks} technique marks not converted (slides, bends, ...)")
+    if result.staff_bars:
+        out.append(f"{result.staff_bars} bars with durations read from the standard staff")
     out.append(f"{result.warnings} warnings: " + ", ".join(f"{k} {v}" for k, v in result.warnings_by_category.items()))
     return out + list(result.notices)
 
@@ -394,6 +399,7 @@ class _Text:
         self.wide: list[tuple[int, int, float]] = []    # wide bars read as one measure: (page index, bar no, x)
         self.bar_of: dict[int, int] = {}        # id(RawBar) -> its first final bar number (first play)
         self.page_bars: dict[int, tuple[int, int]] = {}  # page index -> first and last final bar of its first play
+        self.staff_raw: set[int] = set()        # id(RawBar) whose first-play bars were written from the staff (WP5c)
 
 
 def _resolve_rhythm(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], scale: float,
@@ -433,8 +439,8 @@ def _resolve_rhythm(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], 
         notice = f"No rhythm marks in this video: durations of {spacing} bars are estimated from note spacing."
         log.warning("[rhythm] %s", notice)
         text.notices.append(notice)
-    log.info("Rhythm: %d bars from the marks, %d solver-corrected, %d from spacing, %d empty", sources["marks"],
-             sources["solved"], sources["spacing"], sources["empty"])
+    log.info("Rhythm: %d bars from the marks, %d from the standard staff, %d solver-corrected, %d from spacing, "
+             "%d empty", sources["marks"], sources["staff"], sources["solved"], sources["spacing"], sources["empty"])
     return bars
 
 
@@ -458,7 +464,8 @@ def _rhythm_prelude(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], 
     log.info("Spacing unit: %s", f"{u:.1f} px per 16th" if u is not None else "none (spacing not linear)")
     grid = u if u is not None else rhythm.spacing_grid(ordered)
     # a per-bar meter is estimated from spacing only for bars that overflow the meter, or in a video without marks
-    free = not any(e.mark is not None and e.mark.value is not None for raw in ordered for e in raw.events)
+    free = not any(e.mark is not None and e.mark.value is not None and not e.mark.staff
+                   for raw in ordered for e in raw.events)
     return meter, u, pads, grid, free
 
 
@@ -468,7 +475,7 @@ def _rhythm_bars(raw_pages, text: "_Text", bars: list[Bar], previous: dict, mete
     """Every recognised bar resolved in play order (see _resolve_rhythm); `once`: every page played once."""
     read: tuple[int, int] | None = None                    # the latest time signature read, in play order
     if not once:
-        text.wide, text.bar_of, text.page_bars = [], {}, {}
+        text.wide, text.bar_of, text.page_bars, text.staff_raw = [], {}, {}, set()
     for page, raw_bars in raw_pages:
         played = raw_bars
         start = len(bars) + 1
@@ -485,8 +492,11 @@ def _rhythm_bars(raw_pages, text: "_Text", bars: list[Bar], previous: dict, mete
                 read = signed or read
                 span = sy.span[k] if k is not None else 1
                 at = recognize.where(page.index, page.t0, 0.0).split(", x=")[0]
+                note = ("standard staff not read at x=" + ", ".join(f"{x:.0f}" for x in raw.staff_missing)
+                        if raw.staff_missing else "")
                 out = rhythm.to_bars(raw, read or meter, u, len(bars) + 1, at, span, sy.span_cuts.get(k), pads, grid,
-                                     free_meter=free, neighbour=previous.get(page.index), held=read is not None)
+                                     note=note, free_meter=free, neighbour=previous.get(page.index),
+                                     held=read is not None)
                 if read is not None and signed is None and len(out) == 1 and out[0].time_sig != read:
                     read = out[0].time_sig
                 if out[-1].source == "spacing":
@@ -497,6 +507,8 @@ def _rhythm_bars(raw_pages, text: "_Text", bars: list[Bar], previous: dict, mete
                     owners += [page.index] * len(out)
                 if not once and not r:
                     text.bar_of[id(raw)] = len(bars) + 1
+                    if all(bar.source == "staff" for bar in out):
+                        text.staff_raw.add(id(raw))
                 bars += out
             if not once and not r and len(bars) >= start:
                 text.page_bars[page.index] = (start, len(bars))
@@ -546,6 +558,22 @@ def _page_timing(pages: list[video.Page], beats: dict[int, float], notices: list
     return bpm
 
 
+def _held_voice_notices(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], text: "_Text") -> list[str]:
+    """One notice for the bars with a held lower voice (lead ruling, WP5c): the video's norm, not a per-bar WARNING;
+    only bars written from the staff count (a spacing fallback is not), each with a located INFO line."""
+    n = 0
+    for page, bars in raw_pages:
+        for raw in bars:
+            if raw.held_voice and id(raw) in text.staff_raw:
+                n += 1
+                at = recognize.where(page.index, page.t0, 0.0).split(", x=")[0]
+                log.info("Bar %d (%s): a held lower voice; its notes are written up to the next onset",
+                         text.bar_of.get(id(raw), 0), at)
+    # a lower bound: a held note that starts between onsets or continues a tie is not seen (qa-glyph: bars 25, 61, 118)
+    return [f"At least {n} bars have a held lower voice (e.g. a bass dotted half); its notes are written up to "
+            f"the next onset."] if n else []
+
+
 def _clipped_uncertain(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], text: "_Text") -> int:
     """Chord names written as uncertain because they touch the frame top: those in the recognised bars and in the
     late-frame bars still played (not those _settle_late dropped, cr-wp7)."""
@@ -565,9 +593,8 @@ def _settle_late(pages: list[video.Page], text: "_Text", fps: float, scale: floa
             log.info("%s: annotations change within the page; the later repeats use the late frame's", at)
             continue
         del text.late[page.index]
-        m, sec = divmod((page.text_change or page.first_frame) / fps, 60)
-        log.warning("%s: [text] annotations change within page at %02d:%04.1f without a notation change; the middle "
-                    "frame's annotations are used", at, int(m), sec)
+        log.warning("%s: [text] annotations change within page at %s without a notation change; the middle "
+                    "frame's annotations are used", at, _clock((page.text_change or page.first_frame) / fps))
 
 
 def _check_wide_bars(pages: list[video.Page], beats: dict[int, float], bpm: int,
@@ -900,8 +927,7 @@ def _read_meta(scan: video.VideoScan) -> annotations.MetaText:
             cap.release()
 
     def clock(frame: int) -> str:
-        m, sec = divmod(frame / scan.fps, 60)
-        return f"{int(m):02d}:{sec:04.1f}"
+        return _clock(frame / scan.fps)
 
     where = ([f"screen @ {clock(sc.first_frame)}" for sc in scan.screens]
              + [f"page {p.index + 1} @ {clock(p.first_frame)}" for p in pages]
@@ -978,6 +1004,8 @@ def _rhythm_marks(finals: list[tuple[video.Page, list[recognize.SystemRead], lis
             if style is not None:
                 marks = stems.read_marks(page.ink, read.system, style)
             stems.mark_bars(read, bars, marks, bar_lens, rings)
+            if style is None and read.system.notation is not None:      # WP5c: durations from the standard staff
+                stems.mark_from_notation(bars, stems.read_notation(page.ink, read.system), read.system.notation[2])
             recognize.warn_marks(read, bars)
     events = [e for _, _, per in finals for bars in per for bar in bars for e in bar.events]
     kinds = Counter(e.kind for e in events)
