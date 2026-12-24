@@ -1,0 +1,802 @@
+"""WP5a part 1: TAB-style rhythm marks (stems.py) on synthetic staves and on the fixture pages (ADR 0004 §1)."""
+import json
+import logging
+import sys
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+from conftest import ROOT, load_fixture
+
+from gp8tab import glyphs, ink, layout, recognize, rhythm, staff, stems
+
+sys.path.insert(0, str(ROOT / "tools"))
+import fixture_cmp  # noqa: E402
+import render_glyphs  # noqa: E402
+
+log = logging.getLogger(__name__)
+FIXTURES = ROOT / "tests" / "fixtures"
+DOT = {0: 1.0, 1: 1.5, 2: 1.75}
+HEAD = {"notes": "note", "slash": "slash", "tie": "none"}
+
+
+def fixture_page_mask(video: str, frame: int) -> tuple[np.ndarray, list[staff.System], str]:
+    """AND of the ink masks of 3 frames around `frame` (live video drops out), the page's systems and polarity."""
+    cap = cv2.VideoCapture(str(ROOT / video))
+    frames = []
+    for f in (frame - 2, frame, frame + 2):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f)
+        ok, img = cap.read()
+        if ok:
+            frames.append(img)
+    cap.release()
+    image = frames[len(frames) // 2]
+    polarity = staff.detect_polarity(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+    systems = staff.find_systems(image, polarity)
+    s = systems[0].s if systems else 20.0
+    mask = np.logical_and.reduce([ink.ink_mask(f, polarity, s) for f in frames])
+    return mask, systems, polarity
+
+
+def expected(page: dict) -> tuple[list[tuple[str, int, int, bool]], list[tuple[int, bool]]]:
+    """Stem events (head, value, dots, uncertain) and rests (value, uncertain) of a fixture page, in reading order.
+    Uncertain events and events without TAB rhythm (dur null) take part in the alignment but are not scored
+    (architecture §9); whole notes have no stem."""
+    stem_events, rests = [], []
+    for bar in page["bars"]:
+        for e in bar["events"]:
+            unsure = "uncertain" in e or e.get("rhythm_src") != "tab_stems" or e.get("dur") is None
+            if unsure and e["kind"] == "rest":
+                continue
+            value = round(16 / (e["dur"] / DOT[e.get("dots", 0)])) if e.get("dur") else 0
+            if e["kind"] == "rest":
+                rests.append((value, unsure))
+            elif not (value == 1 and e["kind"] == "notes"):
+                head = "muted" if e.get("muted") else HEAD[e["kind"]]
+                stem_events.append((head, value, e.get("dots", 0), unsure))
+    return stem_events, rests
+
+
+def align(a: list, b: list, weak: list[bool] | None = None) -> list[tuple[int | None, int | None]]:
+    """Global alignment (Needleman-Wunsch) of two sequences of kinds: match +2 (+1 for a weak item of `a`, so certain
+    items are preferred when scores tie), substitution -1, gap -1."""
+    n, m = len(a), len(b)
+    weak = weak or [False] * n
+
+    def hit(i: int, j: int) -> int:
+        return (1 if weak[i] else 2) if a[i] == b[j] else -1
+
+    score = np.zeros((n + 1, m + 1))
+    score[:, 0] = -np.arange(n + 1)
+    score[0, :] = -np.arange(m + 1)
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            diag = score[i - 1, j - 1] + hit(i - 1, j - 1)
+            score[i, j] = max(diag, score[i - 1, j] - 1, score[i, j - 1] - 1)
+    out, i, j = [], n, m
+    while i or j:
+        if i and j and score[i, j] == score[i - 1, j - 1] + hit(i - 1, j - 1):
+            out.append((i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif i and score[i, j] == score[i - 1, j] - 1:
+            out.append((i - 1, None))
+            i -= 1
+        else:
+            out.append((None, j - 1))
+            j -= 1
+    return out[::-1]
+
+
+def compare(found: list[tuple[str, int, int]], want: list[tuple[str, int, int, bool]]) -> dict:
+    """Align detected and expected stem events by head kind (both in x order) and score them. Same-kind pairs with a
+    certain event are found (value and dots checked); any pair with an uncertain event is neutral; a different-kind
+    pair with a certain event counts as one missing and one spurious."""
+    pairs = align([w[0] for w in want], [f[0] for f in found], [w[3] for w in want])
+    matched = [(want[i], found[j]) for i, j in pairs
+               if i is not None and j is not None and not want[i][3] and want[i][0] == found[j][0]]
+    neutral = sum(1 for i, j in pairs if i is not None and j is not None and want[i][3])
+    certain = [w for w in want if not w[3]]
+    spurious = len(found) - len(matched) - neutral
+    return {"expected": len(certain), "found": len(matched), "spurious": spurious,
+            "value_ok": sum(w[1] == f[1] and w[2] == f[2] for w, f in matched),
+            "kinds": {k: (sum(w[0] == k for w in certain), sum(w[0] == k for w, _ in matched),
+                          sum(f[0] == k for f in found) - sum(f[0] == k for _, f in matched)
+                          - sum(1 for i, j in pairs
+                                if i is not None and j is not None and want[i][3] and found[j][0] == k))
+                      for k in ("note", "slash", "muted", "none")}}
+
+
+def page_report(key: str) -> list[dict]:
+    """Per fixture page: stems/rests read with the video's style (estimated over the fixture pages first)."""
+    fx = json.loads((FIXTURES / f"{key}.json").read_text(encoding="utf-8"))
+    pages = []
+    for page in fx["pages"]:
+        frame = page.get("frame") or int(round(page["t"] * fx["fps"]))
+        mask, systems, _ = fixture_page_mask(fx["video"], frame)
+        pages.append((page, mask, systems))
+    style = stems.estimate_style([stems.read_marks(m, sy) for _, m, systems in pages for sy in systems])
+    out = []
+    for page, mask, systems in pages:
+        found, rests = [], []
+        for sy in systems:
+            marks = stems.read_marks(mask, sy, style)
+            found += [(st.head, st.value, st.dots) for st in marks.stems]
+            rests += [r.value for r in marks.rests]
+        want, want_rests = expected(page)
+        rep = compare(found, want)
+        rep.update(t=page["t"], style=style, rests=(len(want_rests), len(rests)), rest_values=(want_rests, rests))
+        out.append(rep)
+    return out
+
+
+# --- synthetic staves ------------------------------------------------------------------------------------------------
+S = 20
+Y0 = 60
+LINES = [Y0 + S * k for k in range(6)]
+TIP = int(LINES[-1] + 2.5 * S)
+
+
+def _system(w: int = 900) -> staff.System:
+    return staff.System([float(y) for y in LINES], float(S), 40, w - 40, [(40, w - 40)], None,
+                        [(40, 40), (w - 40, w - 40)],
+                        [1])
+
+
+def _canvas(w: int = 900) -> np.ndarray:
+    img = np.zeros((TIP + 3 * S, w), np.uint8)
+    for y in LINES:
+        img[y, 40:w - 40] = 255
+    return img
+
+
+def _digit(img: np.ndarray, x: int, line: int, text: str = "3") -> None:
+    y = LINES[line]
+    img[y - 9:y + 10, x - 8:x + 9] = 0
+    cv2.putText(img, text, (x - 6, y + 7), cv2.FONT_HERSHEY_SIMPLEX, 0.55, 255, 2)
+
+
+def _stem(img: np.ndarray, x: int, top: int) -> None:
+    img[top:TIP + 1, x:x + 2] = 255
+
+
+def test_values_from_beams_and_short_stem() -> None:
+    """Quarter (no beam), 8th pair (1 beam), 16th pair (2 beams), half (short detached stem), whole (no stem)."""
+    img = _canvas()
+    for x in (100, 160, 220, 280, 340, 400):
+        _digit(img, x, 3)
+    for x in (100, 160, 220, 280, 340):
+        _stem(img, x, LINES[3] + 11)
+    img[TIP - 2:TIP + 1, 160:222] = 255                                # 8th beam
+    img[TIP - 2:TIP + 1, 280:342] = 255                                # 16th beams
+    img[TIP - 9:TIP - 6, 280:342] = 255
+    img[TIP - 12:TIP + 1, 460:462] = 255                               # half note: short stem near the tip only
+    _digit(img, 460, 3)
+    marks = stems.read_marks(img > 0, _system(), stems.Style("below", 2.5, True))
+    got = [(round(st.x), st.value, st.head) for st in marks.stems]
+    assert [v for _, v, _ in got] == [4, 8, 8, 16, 16, 2], got
+    assert all(h == "note" for _, _, h in got)
+
+
+def test_slash_head_and_stem_only_tie() -> None:
+    """A diagonal between lines 2 and 3 on its stem is a slash; a stem with nothing above it is a stem-only tie."""
+    img = _canvas()
+    for k in range(3):
+        _digit(img, 100 + 60 * k, 4)
+        _stem(img, 100 + 60 * k, LINES[4] + 11)
+    cv2.line(img, (400, LINES[3] - 2), (420, LINES[2] + 2), 255, 3)    # slash, lower end at x 400
+    _stem(img, 400, LINES[3] - 2)
+    _stem(img, 480, LINES[-1] + int(0.9 * S))                          # tie: starts below the staff, no mark above
+    heads = [st.head for st in stems.read_marks(img > 0, _system(), stems.Style("below", 2.5, True)).stems]
+    assert heads == ["note", "note", "note", "slash", "none"], heads
+
+
+def test_no_stems_without_tab_rhythm() -> None:
+    """A TAB without stems (interstellar) gives no style and no stems; stems above a system with a 5-line staff over
+    it belong to that staff."""
+    img = _canvas()
+    _digit(img, 100, 2)
+    m = stems.read_marks(img > 0, _system())
+    assert m.side is None and m.stems == []
+    assert stems.estimate_style([m]) is None
+    sy = _system()
+    up = np.zeros((TIP + 3 * S + 100, 900), bool)
+    up[100:] = img > 0
+    for x in (200, 260, 320):
+        up[30:100 + LINES[0] - 5, x:x + 2] = True                      # long strokes coming down from above
+    shifted = staff.System([y + 100 for y in sy.string_y], sy.s, sy.x0, sy.x1, sy.bars, (100, 140, 10.0),
+                           sy.barlines, sy.span)
+    assert stems.read_marks(up, shifted).stems == []
+
+
+# --- fixture gates (architecture §8 WP5a) ----------------------------------------------------------------------------
+@pytest.mark.parametrize("key", ["summer", "mishiranu", "dream", "chauchau"])
+def test_fixture_marks(key: str) -> None:
+    """Per fixture page: every TAB-stem event found with value and dots exact, no spurious stem; slash, muted-slash,
+    stem-only tie and rest events: none missing, none extra; rest type exact."""
+    fx = json.loads((FIXTURES / f"{key}.json").read_text(encoding="utf-8"))
+    if not (ROOT / fx["video"]).exists():
+        pytest.skip(f"video not found: {fx['video']}")
+    for rep in page_report(key):
+        where = f"{key} t={rep['t']}"
+        assert rep["found"] == rep["expected"] and rep["spurious"] == 0, (where, rep)
+        assert rep["value_ok"] == rep["expected"], (where, rep)
+        want_rests = [v for v, unsure in rep["rest_values"][0] if not unsure]
+        assert rep["rest_values"][1] == want_rests, (where, rep["rest_values"])
+
+
+def test_interstellar_has_no_tab_marks() -> None:
+    fx = json.loads((FIXTURES / "interstellar.json").read_text(encoding="utf-8"))
+    if not (ROOT / fx["video"]).exists():
+        pytest.skip(f"video not found: {fx['video']}")
+    for page in fx["pages"]:
+        mask, systems, _ = fixture_page_mask(fx["video"], page.get("frame") or int(round(page["t"] * fx["fps"])))
+        for sy in systems:
+            m = stems.read_marks(mask, sy)
+            assert m.stems == [] and m.rests == [], (page["t"], len(m.stems), len(m.rests))
+
+
+# --- ring + stem durations (architecture §4.4 "Long notes: ring + stem", user reference pictures A and B) -----------
+WHOLE, HALF, QUARTER = 16, 8, 4
+
+
+def test_reference_a() -> None:
+    """A: bar 1 a circled 3 without stem -> whole; bar 2 two circled 3s with short stems -> halves; bar 3 four plain
+    3s with full stems -> quarters. No WARNING."""
+    assert stems.long_note_duration(True, "none", 0, 0, True, WHOLE, None, True) == (WHOLE, [])
+    for _ in range(2):
+        assert stems.long_note_duration(True, "short", 0, 0, False, WHOLE, None, True) == (HALF, [])
+    for _ in range(4):
+        assert stems.long_note_duration(False, "full", 0, 0, False, WHOLE, None, True) == (QUARTER, [])
+
+
+@pytest.mark.parametrize("bar_len", [16, 12])
+def test_reference_b_ringed_chord_fills_the_bar(bar_len: int) -> None:
+    """B: one ellipse-enclosed chord per bar, no stems -> it fills the bar (whole in 4/4; dotted half in 3/4)."""
+    assert stems.long_note_duration(True, "none", 0, 0, True, bar_len, None, True) == (bar_len, [])
+
+
+def test_short_stem_with_dot_is_a_dotted_half() -> None:
+    assert stems.long_note_duration(True, "short", 0, 1, False, WHOLE, None, True) == (12, [])
+
+
+def test_population_is_only_a_cross_check_with_stem_evidence() -> None:
+    """Stem evidence decides; a bar population that disagrees gives one [rhythm] WARNING."""
+    d, warn = stems.long_note_duration(True, "none", 0, 0, False, WHOLE, None, True)
+    assert d == WHOLE and len(warn) == 1 and warn[0].startswith("[rhythm]")
+    d, warn = stems.long_note_duration(True, "short", 0, 0, True, WHOLE, None, True)
+    assert d == HALF and len(warn) == 1 and warn[0].startswith("[rhythm]")
+
+
+def test_no_stem_evidence_falls_back_to_the_bar_population() -> None:
+    assert stems.long_note_duration(True, None, 0, 0, True, 12, None, True) == (12, [])
+    assert stems.long_note_duration(True, None, 0, 1, False, WHOLE, None, True) == (12, [])
+
+
+@pytest.mark.parametrize("rings_in_video, warned", [(True, 1), (False, 0)])
+def test_unringed_long_notes_warn_only_where_rings_are_drawn(rings_in_video: bool, warned: int) -> None:
+    """Not ringed + no stem -> fills the bar; not ringed + short stem -> half; a WARNING only if the video draws rings
+    elsewhere (then a missing ring is suspicious)."""
+    d, warn = stems.long_note_duration(False, "none", 0, 0, True, WHOLE, None, rings_in_video)
+    assert d == WHOLE and len(warn) == warned
+    d, warn = stems.long_note_duration(False, "short", 0, 0, False, WHOLE, None, rings_in_video)
+    assert d == HALF and len(warn) == warned
+
+
+def test_ring_and_full_stem_take_the_reading_that_completes_the_bar() -> None:
+    """Ringed + full stem (or beams): the reading that completes the bar wins; if neither or both do, the stem; always
+    a WARNING naming both readings."""
+    d, warn = stems.long_note_duration(True, "full", 0, 0, False, WHOLE, 8, True)      # ring half completes 8 + 8
+    assert d == HALF and len(warn) == 1 and "ring" in warn[0] and "stem" in warn[0]
+    d, warn = stems.long_note_duration(True, "full", 1, 0, False, WHOLE, 14, True)     # stem 8th completes 14 + 2
+    assert d == 2 and len(warn) == 1
+    d, warn = stems.long_note_duration(True, "full", 0, 0, False, WHOLE, 5, True)      # neither: the stem
+    assert d == QUARTER and len(warn) == 1
+    d, warn = stems.long_note_duration(True, "full", 0, 0, True, WHOLE, None, True)    # sum unknown: the stem
+    assert d == QUARTER and len(warn) == 1
+
+
+# --- event marks (WP5a part 2 prep): stems and rests assigned to events by x -----------------------------------------
+def _ev(x: float, ringed: bool = False, kind: str = "notes") -> SimpleNamespace:
+    return SimpleNamespace(x=x, kind=kind, ringed=ringed)
+
+
+def _mark_stem(x: float, short: bool = False, beams: int = 0, dots: int = 0, head: str = "note") -> stems.Stem:
+    return stems.Stem(x, 0, 0, "below", short, beams, dots, head, 2 if short else stems.VALUES.get(beams), 1.0)
+
+
+def _bar(*events: SimpleNamespace) -> SimpleNamespace:
+    return SimpleNamespace(events=list(events))
+
+
+def test_event_marks_reference_a() -> None:
+    """Picture A through event_marks: bar 1 circled 3 no stem, bar 2 two circled 3s with short stems, bar 3 four
+    plain 3s with full stems."""
+    bars = [_bar(_ev(100, True)), _bar(_ev(300, True), _ev(400, True)),
+            _bar(_ev(500), _ev(540), _ev(580), _ev(620))]
+    marks = stems.Marks("below", [_mark_stem(300, True), _mark_stem(400, True)]
+                        + [_mark_stem(x) for x in (500, 540, 580, 620)], [])
+    got = stems.event_marks(bars, marks, 30.0, 16, True)
+    assert [[(m.value, m.dots, m.rest) for m in bar] for bar in got] == [
+        [(1, 0, False)], [(2, 0, False)] * 2, [(4, 0, False)] * 4]
+    assert all(not m.warnings for bar in got for m in bar)
+
+
+def test_event_marks_reference_b_in_three_four() -> None:
+    """Picture B: one ringed chord per bar without stems fills the bar: whole in 4/4, dotted half in 3/4."""
+    marks = stems.Marks("below", [_mark_stem(900)], [])
+    for bar_len, want in ((16, (1, 0)), (12, (2, 1))):
+        got = stems.event_marks([_bar(_ev(100, True)), _bar(_ev(900))], marks, 30.0, bar_len, True)
+        assert (got[0][0].value, got[0][0].dots) == want
+
+
+def test_event_marks_stem_values_dots_and_matching_distance() -> None:
+    """A stem joins an event within STEM_EVENT_DX_S; beams and dots give the value; farther away: no stem."""
+    s = 30.0
+    near = layout.STEM_EVENT_DX_S * s - 1
+    marks = stems.Marks("below", [_mark_stem(100 + near, beams=1, dots=1), _mark_stem(200, beams=2),
+                                  _mark_stem(300, beams=3)], [])
+    got = stems.event_marks([_bar(_ev(100), _ev(200), _ev(300), _ev(300 + 2 * layout.STEM_EVENT_DX_S * s + 30))],
+                            marks, s, 16, False)[0]
+    assert [(m.value, m.dots) for m in got[:3]] == [(8, 1), (16, 0), (32, 0)]
+    assert got[3].value == 1 and len(got[3].warnings) == 1    # no stem where stems are drawn: fills the bar; not alone
+
+
+def test_event_marks_rests_take_their_rest_value() -> None:
+    marks = stems.Marks("below", [_mark_stem(100)], [stems.Rest(200, 0, (190, 0, 210, 30), 8, 1.0),
+                                                 stems.Rest(300, 0, (290, 0, 310, 30), None, 0.4)])
+    got = stems.event_marks([_bar(_ev(100), _ev(200, kind="rest"), _ev(300, kind="rest"))], marks, 30.0, 16, False)[0]
+    assert [(m.value, m.rest) for m in got] == [(4, False), (8, True), (None, True)]
+
+
+def test_event_marks_without_tab_stems_use_the_bar_population() -> None:
+    """No TAB-style stems (side None, e.g. interstellar): ringed events by population, others unreadable."""
+    got = stems.event_marks([_bar(_ev(100, True)), _bar(_ev(300, True), _ev(400))], stems.Marks(None, [], []),
+                            30.0, 16, True)
+    assert [[m.value for m in bar] for bar in got] == [[1], [2, None]]
+
+
+# --- mark_bars (WP5a part 2): stem-defined events into the bars, RhythmMark on every event ---------------------------
+def _read(s: float = 30.0) -> recognize.SystemRead:
+    sy = staff.System([100.0 + i * s for i in range(6)], s, 0, 2000, [(0, 1000), (1000, 2000)], None,
+                      [(0, 0), (1000, 1000), (2000, 2000)], [1, 1])
+    return recognize.SystemRead(0, 0, sy, 12.0, [], [])
+
+
+def _note(x: float, ringed: bool = False) -> recognize.RawEvent:
+    match = SimpleNamespace(label="3", score=1.0, confident=True)
+    return recognize.RawEvent(x, "notes", [recognize.RawNote(1, 3, False, False, match, ringed=ringed)])
+
+
+def test_mark_bars_adds_slash_tie_and_rest_events_with_marks(caplog: pytest.LogCaptureFixture) -> None:
+    read = _read()
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_note(100), _note(500)], [], []),
+            recognize.RawBar(0, 0, 1, 1000, 2000, [_note(1100, ringed=True)], [], [])]
+    marks = stems.Marks("below", [_mark_stem(100), _mark_stem(300, head="slash", beams=1),
+                                  _mark_stem(400, head="muted", beams=2), _mark_stem(500, head="none"),
+                                  _mark_stem(700, head="note")],
+                        [stems.Rest(800, 0, (790, 0, 810, 30), 4, 1.0)])
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        stems.mark_bars(read, bars, marks, 16, True)
+    got = [(e.x, e.kind, e.muted, e.mark.value, e.mark.rest) for e in bars[0].events]
+    assert got == [(100, "notes", False, 4, False), (300, "slash", False, 8, False), (400, "slash", True, 16, False),
+                   (500, "notes", False, 4, False), (800, "rest", False, 4, True)]
+    assert [(e.kind, e.mark.value) for e in bars[1].events] == [("notes", 1)]
+    # a "none" head at a note event is that note's stem; a "note" head without a note event is reported
+    assert any("700" in r.getMessage() and "page 1" in r.getMessage() for r in caplog.records)
+
+
+def test_mark_bars_stem_only_tie_and_located_rhythm_warning(caplog: pytest.LogCaptureFixture) -> None:
+    read = _read()
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_note(100, ringed=True), _note(500)], [], [])]
+    marks = stems.Marks("below", [_mark_stem(300, head="none", beams=1), _mark_stem(500)], [])
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        stems.mark_bars(read, bars, marks, 16, True)
+    assert [(e.x, e.kind, e.mark.value) for e in bars[0].events] == [(100, "notes", 1), (300, "tie", 8),
+                                                                      (500, "notes", 4)]
+    rhythm = [r.getMessage() for r in caplog.records
+              if "[rhythm]" in r.getMessage() and "bar marks" not in r.getMessage()]
+    assert len(rhythm) == 1 and rhythm[0].startswith("page 1 @ 00:12.0") and "x=100" in rhythm[0]
+
+
+# --- fixture_cmp rhythm comparison (WP5a gate) ------------------------------------------------------------------------
+def _fx_event(kind: str, dur: int | None, frets: str = "------", **extra: object) -> dict:
+    return {"kind": kind, "dur": dur, "frets": list(frets), "dots": 0, "rhythm_src": "tab_stems", **extra}
+
+
+def _raw(x: float, kind: str, value: int | None, dots: int = 0, muted: bool = False) -> recognize.RawEvent:
+    notes = [] if kind != "notes" else _note(x).notes
+    return recognize.RawEvent(x, kind, notes, muted, None, recognize.RhythmMark(value, dots, None, kind == "rest"))
+
+
+def test_fixture_rhythm_compare_exact_and_differences() -> None:
+    page = {"bars": [{"events": [_fx_event("notes", 4, "---3--"), _fx_event("slash", 2, muted=True),
+                                 _fx_event("tie", 2), _fx_event("rest", 8)]},
+                     {"events": [_fx_event("notes", 16, "---3--", ringed=True)]}]}
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_raw(100, "notes", 4), _raw(200, "slash", 8, muted=True),
+                                                _raw(300, "tie", 8), _raw(400, "rest", 2)], [], []),
+            recognize.RawBar(0, 0, 1, 1000, 2000, [_raw(1100, "notes", 1)], [], [])]
+    exp, got = fixture_cmp.expected_rhythm(page), fixture_cmp.got_rhythm(bars, 16)
+    assert fixture_cmp.compare_rhythm(exp, got, "t=1") == []
+    bars[0].events[1] = _raw(200, "slash", 8)                   # muted lost
+    bars[0].events[3] = _raw(400, "rest", 4)                    # wrong rest value
+    del bars[0].events[2]                                       # tie missing
+    bars[1].events.append(_raw(1500, "slash", 8))               # extra slash
+    problems = fixture_cmp.compare_rhythm(exp, fixture_cmp.got_rhythm(bars, 16), "t=1")
+    assert len(problems) == 4 and all(p.startswith("t=1") for p in problems), problems
+
+
+def test_fixture_rhythm_compare_skips_unscored_events() -> None:
+    """Events without TAB rhythm (rhythm_src not tab_stems, dur null) or marked uncertain align but are not scored."""
+    page = {"bars": [{"events": [_fx_event("notes", None, "---3--"), {**_fx_event("notes", 4, "---5--"),
+                                                                      "rhythm_src": "std_staff"},
+                                 {**_fx_event("notes", 2, "---7--"), "uncertain": "note"}]}]}
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_raw(100, "notes", None), _raw(200, "notes", 8),
+                                                _raw(300, "notes", 16)], [], [])]
+    assert fixture_cmp.compare_rhythm(fixture_cmp.expected_rhythm(page), fixture_cmp.got_rhythm(bars, 16),
+                                      "t=1") == []
+    # an uncertain event read as another kind in its place (dream t=105: slash-shaped head on a tie stem)
+    page = {"bars": [{"events": [{**_fx_event("tie", 2), "uncertain": "slash-shaped head"}, _fx_event("rest", 8)]}]}
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_raw(100, "slash", 8), _raw(300, "rest", 2)], [], [])]
+    assert fixture_cmp.compare_rhythm(fixture_cmp.expected_rhythm(page), fixture_cmp.got_rhythm(bars, 16),
+                                      "t=1") == []
+
+
+def test_marks_near_stem_events_are_explained(caplog: pytest.LogCaptureFixture) -> None:
+    """Architect (WP5a): marks within MARK_EVENT_CLEAR_S of a slash/tie/rest event from stems.py are that event; the
+    per-bar mark WARNING (recognize.warn_marks) names only the rest, after the events exist."""
+    read = _read()
+    s = read.system.s
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_note(100)], [], [300.0, 810.0, 300 - 0.6 * s])]
+    marks = stems.Marks("below", [_mark_stem(100), _mark_stem(300, head="slash", beams=1)],
+                        [stems.Rest(800, 0, (790, 0, 810, 30), 4, 1.0)])
+    stems.mark_bars(read, bars, marks, 16, False)
+    assert bars[0].unexplained == [300 - 0.6 * s]
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        recognize.warn_marks(read, bars)
+    got = [r.getMessage() for r in caplog.records if "marks not converted" in r.getMessage()]
+    assert len(got) == 1 and "1 marks" in got[0] and f"x={300 - 0.6 * s:.0f}" in got[0]
+
+
+def test_a_slash_glyph_right_of_its_stem_is_explained() -> None:
+    """The slash leaves its stem's top up-right: its glyph centre lies up to ~0.66 s right of the stem (dream t=71.5,
+    mishiranu 0.57 s), so the slash explains marks up to MARK_SLASH_REACH_S right of it, MARK_EVENT_CLEAR_S left."""
+    read = _read()
+    s = read.system.s
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [], [], [300 + 0.66 * s, 300 + 0.9 * s, 300 - 0.6 * s, 300 + 1.2 * s])]
+    stems.mark_bars(read, bars, stems.Marks("below", [_mark_stem(300, head="slash", beams=1)], []), 16, False)
+    assert bars[0].unexplained == [300 - 0.6 * s, 300 + 1.2 * s]
+
+
+CHAUCHAU = load_fixture("chauchau") or {"video": "chauchau.mp4", "pages": []}   # absent: its tests skip
+
+
+@pytest.mark.skipif(not (ROOT / CHAUCHAU["video"]).exists(), reason="chauchau video not found")
+def test_clef_and_time_signature_are_not_technique_marks(caplog: pytest.LogCaptureFixture) -> None:
+    """Architect (WP5a follow-up a): chauchau page 1 starts with an instrument label left of the first barline, the
+    T/A/B clef and a 4/4 time signature. The clef column is the one after that barline (rule 6), and the stacked time
+    signature digits at the bar start are counted at INFO, not as unexplained marks."""
+    page = CHAUCHAU["pages"][0]
+    mask, systems, _ = fixture_page_mask(CHAUCHAU["video"], page["frame"])
+    with caplog.at_level(logging.INFO, logger="gp8tab.recognize"):
+        read = recognize.read_system(mask, systems[0], 0, 0, page["t"])
+    assert [round(x) for x, *_ in read.marks if x < 160] == []
+    assert any("clef/time signature" in r.getMessage() for r in caplog.records)
+
+
+def test_mark_pieces_close_together_count_once(caplog: pytest.LogCaptureFixture) -> None:
+    """Architect (WP5a follow-up b): mark pieces within MARK_MERGE_S of each other are one mark (chauchau x 596/604)."""
+    read = _read()
+    s = read.system.s
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [], [], [600.0, 600 + 0.25 * s, 600 + 0.5 * s, 900.0])]
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        recognize.warn_marks(read, bars)
+    got = [r.getMessage() for r in caplog.records if "marks not converted" in r.getMessage()]
+    assert len(got) == 1 and ": [technique] 2 marks not converted" in got[0], got
+
+
+def test_mark_pieces_merge_by_the_gap_between_their_boxes(caplog: pytest.LogCaptureFixture) -> None:
+    """Pieces of one mark lie 0.39 s apart centre to centre (chauchau x 596/604, 0.3 s wide): the gap between their
+    boxes decides."""
+    read = _read()
+    s = read.system.s
+    read.marks = [(596.0, 150.0, int(0.3 * s), 10), (596 + 0.39 * s, 150.0, int(0.3 * s), 10), (900.0, 150.0, 5, 10)]
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [], [], [x for x, *_ in read.marks])]
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        recognize.warn_marks(read, bars)
+    got = [r.getMessage() for r in caplog.records if "marks not converted" in r.getMessage()]
+    assert len(got) == 1 and ": [technique] 2 marks not converted" in got[0], got
+
+
+# --- WP5a fix round 1 (cr-frets W1/W2, lead, architect, qa-staff) ----------------------------------------------------
+def _marks_of(bars: list[recognize.RawBar]) -> list[tuple]:
+    return [(e.x, e.kind, e.mark.value, e.mark.dots, e.mark.fixed, e.mark.confidence) for b in bars for e in b.events]
+
+
+def test_rhythm_mark_confidence_and_fixed() -> None:
+    """Architect: confidence = the stem's/rest's measured confidence; fixed = the value comes from the long-note
+    rules."""
+    read = _read()
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_note(100), _note(500, ringed=True)], [], [])]
+    stem = _mark_stem(100)
+    stem.confidence = 0.7
+    stems.mark_bars(read, bars, stems.Marks("below", [stem], [stems.Rest(800, 0, (790, 0, 810, 30), 8, 0.6)]), 16,
+                    True)
+    assert _marks_of(bars) == [(100, "notes", 4, 0, False, 0.7), (500, "notes", 1, 0, True, 1.0),
+                               (800, "rest", 8, 0, False, 0.6)]
+
+
+def test_four_beams_and_shared_stems_warn(caplog: pytest.LogCaptureFixture) -> None:
+    """Lead: >= 4 beams -> value None + located [rhythm] WARNING; one stem per event (the farther event gets None +
+    WARNING); a second stem within reach of a note is named in a WARNING."""
+    read = _read()
+    s = read.system.s
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_note(100), _note(100 + 0.3 * s), _note(500), _note(800)], [], [])]
+    marks = stems.Marks("below", [_mark_stem(100 + 0.05 * s), _mark_stem(500, beams=4), _mark_stem(800),
+                                  _mark_stem(800 + 0.3 * s, beams=1)], [])
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        stems.mark_bars(read, bars, marks, 16, False)
+    assert [e.mark.value for e in bars[0].events] == [4, None, None, 4]
+    text = [r.getMessage() for r in caplog.records if "[rhythm]" in r.getMessage()]
+    assert any(f"x={100 + 0.3 * s:.0f}" in t and "stem" in t for t in text)          # the farther event
+    assert any("x=500" in t and "4 beams" in t for t in text)
+    assert any("x=800" in t and f"{800 + 0.3 * s:.0f}" in t for t in text)           # second stem named
+
+
+def test_a_stem_under_a_fret_glyph_never_becomes_a_slash(caplog: pytest.LogCaptureFixture) -> None:
+    """cr-frets W2: a parenthesised or ringed note's stem can read as a muted head; with a note glyph right above the
+    stem top it is that note's stem: no slash event, the 'stem with a note head' WARNING instead."""
+    read = _read()
+    s = read.system.s
+    match = glyphs.Match("3", 0.95, "8", 0.4)
+    read.glyphs = [recognize.FretGlyph(0, 0, 2, 290, 150, 20, 25, np.ones((25, 20), np.uint8), match)]
+    stem = stems.Stem(300, 175 + int(0.2 * s), 400, "below", False, 0, 0, "muted", 4, 1.0)
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_note(700)], [], [])]
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        stems.mark_bars(read, bars, stems.Marks("below", [stem, _mark_stem(700)], []), 16, False)
+    assert [e.kind for e in bars[0].events] == ["notes"]
+    assert any("note head" in r.getMessage() and "x=300" in r.getMessage() for r in caplog.records)
+
+
+def test_bar_whose_marks_do_not_fill_the_meter_warns_once_from_the_resolver(caplog: pytest.LogCaptureFixture) -> None:
+    """Lead (WP5b): a bar whose marks do not sum to the meter carries exactly one located [rhythm] WARNING, from the
+    rhythm resolver (WP5a's own per-bar check is replaced by it); a bar without readable marks is spacing mode."""
+    read = _read()
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_note(100), _note(500)], [], [])]
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        stems.mark_bars(read, bars, stems.Marks("below", [_mark_stem(100), _mark_stem(500, short=True)], []), 16,
+                        False)
+        assert not [r for r in caplog.records if "[rhythm]" in r.getMessage()]
+        rhythm.to_bars(bars[0], (4, 4), None, 1, "page 1 @ 00:12.0")
+    text = [r.getMessage() for r in caplog.records if "[rhythm]" in r.getMessage()]
+    assert len(text) == 1 and text[0].startswith("[rhythm] Bar 1 (page 1 @ 00:12.0)") and "12/16" in text[0]
+
+
+SUMMER_VIDEO = "Summer time [サマータイム].mp4"
+
+
+@pytest.mark.skipif(not (ROOT / SUMMER_VIDEO).exists(), reason="summer video not found")
+def test_rest_takes_its_augmentation_dot() -> None:
+    """qa-staff: summer scan page 54 (frame 4891) bar 2: a half rest with an oval dot 0.65 s to its right, 0.23 s
+    above its centre (0.37 x 0.26 s) is a dotted half rest."""
+    mask, systems, _ = fixture_page_mask(SUMMER_VIDEO, 4891)
+    marks = stems.read_marks(mask, systems[0], stems.Style("below", 2.52, True))
+    assert [(round(r.x), r.value, r.dots) for r in marks.rests] == [(1240, 2, 1)]
+
+
+@pytest.mark.skipif(not (ROOT / SUMMER_VIDEO).exists(), reason="summer video not found")
+def test_unconfident_rest_type_disagreeing_with_the_shape_warns(monkeypatch: pytest.MonkeyPatch,
+                                                                caplog: pytest.LogCaptureFixture) -> None:
+    """cr-frets W1: a rest the references do not know confidently, whose label differs from the shape rule, gets a
+    located [rhythm] WARNING naming both readings (summer t=21: two rests)."""
+    page = next(p for p in json.loads((FIXTURES / "summer.json").read_text(encoding="utf-8"))["pages"]
+                if p["t"] == 21.0)
+    mask, systems, _ = fixture_page_mask(SUMMER_VIDEO, page["frame"])
+    monkeypatch.setattr(stems.glyphs, "match", lambda crop, group: glyphs.Match("16", 0.5, "8", 0.45))
+    marks = stems.read_marks(mask, systems[0], stems.Style("below", 2.52, True))
+    assert marks.rests and all(r.doubt and "references say 16" in r.doubt for r in marks.rests)
+    bars = [recognize.RawBar(0, 0, 0, a, b, [], [], []) for a, b in systems[0].bars]
+    read = recognize.SystemRead(0, 0, systems[0], 21.0, [], [])
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        stems.mark_bars(read, bars, marks, 16, False)
+    assert sum("references say 16" in r.getMessage() for r in caplog.records) == len(marks.rests)
+
+
+# --- rule 13 (architect): a tie/slur arc on a string line is not a fret ----------------------------------------------
+ARC_LABELS = [str(d) for d in range(10)] + ["X", "(", ")"]
+
+
+@pytest.mark.parametrize("s", [20.0, 35.0])
+def test_no_digit_is_taken_for_a_tie_arc(s: float) -> None:
+    """Every real fret crop of 0-9, X, ( and ) (tools/glyph_sources, all videos), scaled to s, sitting on a string
+    line, fails rule 13 (stroke test disabled: the shape tests alone must keep every digit)."""
+    checked = 0
+    for label in ARC_LABELS:
+        for path in sorted((ROOT / "tools" / "glyph_sources").glob(f"*/fret/{label}/*.png"))[::5]:
+            crop = (glyphs.read_png(path) > 0).astype(np.uint8)
+            k = 0.85 * s / crop.shape[0]
+            crop = (cv2.resize(crop * 255, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) > 127).astype(np.uint8)
+            line = crop.shape[0] // 2
+            crop[line:line + max(1, round(0.05 * s))] = 1           # the string line through the digit
+            assert not recognize.tie_arc(crop, 0, line, s, np.inf), (label, path.name)
+            checked += 1
+    assert checked >= 100
+
+
+@pytest.mark.skipif(not (ROOT / CHAUCHAU["video"]).exists(), reason="chauchau video not found")
+def test_tie_arc_after_a_note_is_no_phantom_fret(caplog: pytest.LogCaptureFixture) -> None:
+    """chauchau p29 (frame 7190): the tie arc leaving the string-2 '0' (x 734) read as an uncertain '4' at x 751 is a
+    tie arc (rule 13): no phantom note, the '0' keeps its stem (8th), the stem at 786 stays a stem-only tie."""
+    mask, systems, _ = fixture_page_mask(CHAUCHAU["video"], 7190)
+    sy = systems[0]
+    read = recognize.read_system(mask, sy, 28, 0, 235.8)
+    arc = next(g for g in read.glyphs if 745 <= g.x <= 760 and g.line == 1)
+    assert recognize.tie_arc(arc.crop, arc.y, sy.string_y[1], sy.s, recognize.stroke_width(read.glyphs))
+    with caplog.at_level(logging.WARNING, logger="gp8tab.recognize"):
+        bars = recognize.finalize(read, defer_marks=True)
+    assert any("[technique] tie/slur arc not converted" in r.getMessage() and "string 2, x=761" in r.getMessage()
+               for r in caplog.records)
+    stems.mark_bars(read, bars, stems.read_marks(mask, sy, stems.Style("below", 2.5, True)), 16, True)
+    near = [(round(e.x), e.kind, e.mark.value) for b in bars for e in b.events if 700 <= e.x <= 800]
+    assert near == [(740, "notes", 8), (786, "tie", 8)], near
+
+
+@pytest.mark.parametrize("s", [20.0, 35.0])
+@pytest.mark.parametrize("font", [cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_COMPLEX, cv2.FONT_HERSHEY_PLAIN])
+def test_no_thin_rendered_digit_is_taken_for_a_tie_arc(s: float, font: int) -> None:
+    """Architect (rule 13 revised): thin single-stroke digits (a thin '7', a footed '1' in the serif font, '2'), X and
+    parentheses on a string line are never arcs; only the shape tests count (stroke test disabled)."""
+    for label in ARC_LABELS:
+        img = np.zeros((int(2 * s), int(2 * s)), np.uint8)
+        scale = cv2.getFontScaleFromHeight(font, int(0.85 * s), 1)
+        (w, h), _ = cv2.getTextSize(label, font, scale, 1)
+        cv2.putText(img, label, (int(0.5 * s), int(0.5 * s) + h), font, scale, 255, 1)
+        ys, xs = np.nonzero(img)
+        crop = (img[ys.min():ys.max() + 1, xs.min():xs.max() + 1] > 0).astype(np.uint8)
+        line = crop.shape[0] // 2
+        crop[line] = 1
+        assert not recognize.tie_arc(crop, 0, line, s, np.inf), (label, font)
+
+
+def _weak(crop: np.ndarray, line: int, x: int, label: str = "4") -> recognize.FretGlyph:
+    """A candidate on string line 1 of `_arc_read` with an uncertain match."""
+    return recognize.FretGlyph(0, 0, 1, x, 0, crop.shape[1], crop.shape[0], crop, glyphs.Match(label, 0.55, "A", 0.5))
+
+
+def _arc_read(s: float, glyph_list: list[recognize.FretGlyph], stem_xs: list[float]) -> recognize.SystemRead:
+    sy = staff.System([0.0] + [i * s for i in range(1, 6)], s, 0, 2000, [(0, 2000)], None, [], [1])
+    return recognize.SystemRead(0, 0, sy, 0.0, glyph_list, [], stem_xs)
+
+
+def _digit_variants(s: float) -> list[tuple[str, np.ndarray]]:
+    out = []
+    for label in ARC_LABELS:
+        for path in sorted((ROOT / "tools" / "glyph_sources").glob(f"*/fret/{label}/*.png")):
+            crop = (glyphs.read_png(path) > 0).astype(np.uint8)
+            k = 0.85 * s / crop.shape[0]
+            out.append((f"{label}:{path.name}", (cv2.resize(crop * 255, None, fx=k, fy=k,
+                                                            interpolation=cv2.INTER_AREA) > 127).astype(np.uint8)))
+    for spec in [v if isinstance(v, str) else v[0] for v in render_glyphs.FONTS.values()]:
+        font = render_glyphs._font(spec, render_glyphs._size_for_cap(spec, round(0.85 * s)))
+        for label in "0123456789X":
+            crop = render_glyphs.tight(render_glyphs.render(label, font) >= 128)
+            out.append((f"{label}:{spec}", crop.astype(np.uint8)))
+    return out
+
+
+@pytest.mark.parametrize("s", [20.0, 28.0, 35.0])
+def test_no_digit_is_removed_as_a_tie_arc_in_context(s: float) -> None:
+    """Lead (W3): every real crop and every font digit, with and without its string line, plain and 2x2-eroded
+    (a faint digit), isolated or next to a confident digit with a stem under each, is never removed as an arc."""
+    sure = glyphs.Match("3", 0.95, "8", 0.4)
+    removed = []
+    for name, crop in _digit_variants(s):
+        for with_line in (True, False):
+            for erode in (False, True):
+                c = crop.copy()
+                line = c.shape[0] // 2
+                if with_line:
+                    c[line:line + max(1, round(0.05 * s))] = 1
+                if erode and min(c.shape) > 6:
+                    c = cv2.erode(c, np.ones((2, 2), np.uint8))
+                y = int(s) - line
+                cand = _weak(c, line, 600)
+                cand.y = y
+                alone = _arc_read(s, [cand], [600 + c.shape[1] / 2])
+                left = recognize.FretGlyph(0, 0, 1, 600 - int(0.9 * s), y, c.shape[1], c.shape[0], c, sure)
+                pair = _arc_read(s, [left, cand], [left.cx, cand.cx])
+                if recognize.tie_arcs(alone, np.inf) or recognize.tie_arcs(pair, np.inf):
+                    removed.append((name, with_line, erode))
+    assert removed == []
+
+
+def test_an_arc_needs_a_note_beside_it_and_no_stem_under_it() -> None:
+    """Lead (W3): the arc shape alone removes nothing: it must leave a confident fret on its line (within
+    ARC_NOTE_GAP_S) and have no stem within STEM_EVENT_DX_S of its centre."""
+    s = 20.0
+    arc = np.zeros((10, 18), np.uint8)
+    cv2.ellipse(arc, (9, 9), (8, 8), 0, 180, 360, 1, 2)
+    digit = np.zeros((17, 12), np.uint8)
+    cv2.ellipse(digit, (6, 8), (5, 7), 0, 0, 360, 1, 2)
+    y = int(s) - 9
+    note = recognize.FretGlyph(0, 0, 1, 500, int(s) - 8, 12, 17, digit, glyphs.Match("0", 0.97, "9", 0.6))
+    cand = _weak(arc, 9, 516)
+    cand.y = y
+    assert recognize.tie_arcs(_arc_read(s, [note, cand], [506.0]), np.inf) == [cand]
+    assert recognize.tie_arcs(_arc_read(s, [cand], []), np.inf) == []                          # no note beside it
+    assert recognize.tie_arcs(_arc_read(s, [note, cand], [506.0, cand.cx]), np.inf) == []      # a stem under it
+    far = _weak(arc, 9, 500 + 12 + int(0.6 * s))
+    far.y = y
+    assert recognize.tie_arcs(_arc_read(s, [note, far], [506.0]), np.inf) == []               # too far from the note
+
+
+@pytest.mark.skipif(not (ROOT / CHAUCHAU["video"]).exists(), reason="chauchau video not found")
+def test_no_cluster_warning_points_at_a_removed_arc(caplog: pytest.LogCaptureFixture) -> None:
+    """qa-staff/lead: the uncertain-cluster WARNING never names a crop that rule 13 removes (no note exists there)."""
+    mask, systems, _ = fixture_page_mask(CHAUCHAU["video"], 7190)
+    read = recognize.read_system(mask, systems[0], 28, 0, 235.8)
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        recognize.consensus([read])
+        recognize.finalize(read, defer_marks=True)
+    assert any("tie/slur arc not converted" in r.getMessage() for r in caplog.records)
+    assert not [r.getMessage() for r in caplog.records if "cluster" in r.getMessage() and "x=761" in r.getMessage()]
+
+
+def test_fixture_rhythm_compare_reports_mismatches_in_uncertain_bars_too() -> None:
+    """cr-rhythm M6 / lead: a bar-level 'uncertain' note does not hide duration differences."""
+    page = {"bars": [{"uncertain": "about a bracket", "events": [_fx_event("notes", 4, "---3--")]}]}
+    bars = [recognize.RawBar(0, 0, 0, 0, 1000, [_raw(100, "notes", 2)], [], [])]
+    exp, got = fixture_cmp.expected_rhythm(page), fixture_cmp.got_rhythm(bars, 16)
+    assert len(fixture_cmp.compare_rhythm(exp, got, "t")) == 1
+
+# --- WP5b round 2: hollow slash heads (qa-staff M1, ADR 0004 §4) ----------------------------------------------
+def _hollow(img: np.ndarray, x: int, upper: int) -> None:
+    """A hollow slash head as in mishiranu p39 (scaled to S): a parallelogram outline 1.3 s tall crossing lines
+    `upper` and `upper` + 1, edges 0.95 s, stroke 0.25 s; lower-left corner at x."""
+    y0, y1 = LINES[upper] - 3, LINES[upper + 1] + 3
+    pts = np.array([[x, y1], [x + 19, y1], [x + 35, y0], [x + 16, y0]], np.int32)
+    cv2.polylines(img, [pts], True, 255, 5)
+
+
+def test_hollow_slash_without_stem_is_a_whole_strum(caplog: pytest.LogCaptureFixture) -> None:
+    """mishiranu p39: a hollow slash head with no stem, alone in its bar after a chord -> a slash event that fills
+    the bar (D2 copies the chord), not an empty bar."""
+    img = _canvas()
+    _hollow(img, 500, 2)
+    marks = stems.read_marks(img > 0, _system(), stems.Style("below", 2.5, False))
+    assert len(marks.hollow) == 1 and abs((marks.hollow[0][0] + marks.hollow[0][2]) / 2 - 517) <= 8
+    read = recognize.SystemRead(0, 0, _system(), 12.0, [], [(513.0, 100.0, 26, 20)])
+    bars = [recognize.RawBar(0, 0, 0, 450, 860, [], [], [513.0])]
+    stems.mark_bars(read, bars, marks, 16, False)
+    assert [(e.kind, e.mark.value) for e in bars[0].events] == [("slash", 1)] and bars[0].unexplained == []
+
+
+def test_hollow_slash_on_a_stem_is_a_half(caplog: pytest.LogCaptureFixture) -> None:
+    img = _canvas()
+    _hollow(img, 500, 2)
+    _stem(img, 502, LINES[3] + 10)                                      # just under the lower-left corner
+    marks = stems.read_marks(img > 0, _system(), stems.Style("below", 2.5, False))
+    read = recognize.SystemRead(0, 0, _system(), 12.0, [], [])
+    bars = [recognize.RawBar(0, 0, 0, 450, 860, [], [], [])]
+    stems.mark_bars(read, bars, marks, 16, False)
+    assert [(e.kind, e.mark.value) for e in bars[0].events] == [("slash", 2)]
+
+
+
+def test_one_slash_event_per_hollow_head(caplog: pytest.LogCaptureFixture) -> None:
+    """Lead (round 3): a hollow head seen twice (its counter split) or next to a stem-made slash gives one event."""
+    read = recognize.SystemRead(0, 0, _system(), 12.0, [], [])
+    hollow = [(507.0, 122.0, 528, 98), (509.0, 121.0, 529, 99)]
+    marks = stems.Marks("below", [_mark_stem(700, head="slash")], [], hollow=hollow + [(690.0, 122.0, 712, 98)])
+    bars = [recognize.RawBar(0, 0, 0, 450, 860, [], [], [])]
+    stems.mark_bars(read, bars, marks, 16, False)
+    assert [round(e.x) for e in bars[0].events if e.kind == "slash"] == [518, 700]
+
+
+def test_event_marks_take_each_bars_own_length() -> None:
+    """Architect (WP7 minor): the ring rules use the bar's actual meter. A ringed note alone in a 3/4 bar is a dotted
+    half, in a 12/8 bar a dotted whole, while a 4/4 bar beside them keeps a whole note."""
+    marks = stems.Marks(None, [], [])
+    got = stems.event_marks([_bar(_ev(100, True)), _bar(_ev(900, True)), _bar(_ev(1700, True))], marks, 30.0,
+                            [12, 24, 16], True)
+    assert [(bar[0].value, bar[0].dots) for bar in got] == [(2, 1), (1, 1), (1, 0)]

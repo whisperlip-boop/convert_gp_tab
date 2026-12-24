@@ -1,0 +1,4 @@
+-r requirements.txt
+pyinstaller==6.14.1
+pyinstaller-hooks-contrib==2025.5
+pytest==8.4.1

@@ -1,0 +1,26 @@
+# build outputs
+build/
+dist/
+
+# python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# sample videos (large, third-party content)
+*.mp4
+
+# third-party scores and video frames (public repo)
+GuitarPro8/
+analysis/frames/
+analysis/out/
+analysis/staff_report/
+
+# local tool state
+.claude/settings.local.json
+.claude/logs/
+
+# scratch outputs
+analysis/architect-scratch/
+analysis/gp-compare/
+*.log

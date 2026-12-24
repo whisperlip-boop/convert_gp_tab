@@ -1,0 +1,730 @@
+"""TAB-style rhythm marks (ADR 0004 §1, architecture §4.3/§4.4, WP5a part 1): stems, beams/flags, dots, stem heads
+(note / strum slash / muted X / none = stem-only tie) and rests, read from a page's ink mask for one TAB system.
+
+All sizes are ratios of the system's line spacing s; positions are working-resolution page pixels.
+
+Join rule (for WP4's column events, applied in part 2): an event at x takes the stem whose x is nearest and within
+STEM_EVENT_DX_S (0.35 s); one stem serves one event. A stem left without an event is an event of its own: head "slash"
+or "muted" -> a strum slash, head "none" -> a stem-only tie. An event without a stem is a whole note in rhythm-in-TAB
+style. A rest is an event of its own at Rest.x.
+"""
+import logging
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+from . import glyphs, ink, layout
+from .recognize import NOTE_LABELS, FretGlyph, RawBar, RawEvent, RhythmMark, SystemRead
+from .staff import System
+
+log = logging.getLogger(__name__)
+
+VALUES = {0: 4, 1: 8, 2: 16, 3: 32}          # beams/flags on a long stem -> note value
+
+
+
+@dataclass
+class Stem:
+    x: float                     # stem column centre
+    top: int                     # end towards the staff
+    tip: int                     # end at the beam row
+    side: str                    # "below" | "above" the staff
+    short: bool                  # detached short stem near the beam row = half note
+    beams: int                   # beams/flags at the tip (max of left and right)
+    dots: int
+    head: str                    # "note" | "slash" | "muted" | "none" (stem-only tie)
+    value: int | None            # 2, 4, 8, 16, 32 (None = unreadable)
+    confidence: float            # 1.0 clear; lower when a measurement was borderline
+
+
+@dataclass
+class Rest:
+    x: float
+    y: float
+    box: tuple[int, int, int, int]   # x0, y0, x1, y1
+    value: int | None                # 1 whole, 2 half, 4, 8, 16 (None = unknown shape)
+    confidence: float
+    dots: int = 0
+    doubt: str = ""                  # [rhythm] text when shape and references disagree (logged with the location)
+
+
+@dataclass(frozen=True)
+class Style:
+    """How a video draws its stems, measured over its pages (`estimate_style`)."""
+    side: str                    # "below" | "above"
+    tip_s: float                 # tip row distance from the outer string line, in s
+    under_note: bool             # stems start right under their note (a gap above the stem = stem-only tie)
+
+
+@dataclass
+class Marks:
+    side: str | None             # side the stems leave the staff; None = no TAB-style stems (e.g. interstellar)
+    stems: list[Stem]
+    rests: list[Rest]
+    tip_s: float | None = None   # measured tip row offset (input to estimate_style)
+    under_note: bool | None = None
+    hollow: list[tuple[float, float, int, int]] = field(default_factory=list)   # (x0, y1, x1, y0) hollow slash heads
+
+
+def read_marks(mask: np.ndarray, system: System, style: Style | None = None) -> Marks:
+    """Rhythm marks of one TAB system.
+
+    Without a style each side is measured on this page alone and the side with more long stems wins (a page
+    needs STEM_MIN_COUNT long stems). With the video's style (`estimate_style` over all pages) only that side is read
+    and the tip row comes from the style, so pages with few or only short stems are read too.
+    Stems above a system with a 5-line staff directly above belong to that staff and are never read (§4.4).
+
+    Args:
+        mask: Ink mask of the page (bool, working pixels), e.g. `Page.ink`.
+        system: The system (WP1).
+        style: The video's stem style, if known.
+
+    Returns:
+        Stems on the chosen side, and rests inside the staff.
+    """
+    h = mask.shape[0]
+    sides = [style.side] if style else ["below"] + ([] if system.notation else ["above"])
+    found = {}
+    for side in sides:
+        m, sy = (mask, system) if side == "below" else (mask[::-1], _flipped(system, h))
+        found[side] = _stems(m, sy, style)
+    best = max(found, key=lambda k: -1 if found[k] is None else sum(not st.short for st in found[k][0]))
+    if found[best] is None:
+        return Marks(None, [], _rests(mask, system, []), hollow=_hollow_slashes(mask, system))
+    stems, tip_s, under_note = found[best]
+    if best == "above":
+        stems = [Stem(st.x, h - 1 - st.top, h - 1 - st.tip, "above", st.short, st.beams, st.dots, st.head, st.value,
+                      st.confidence) for st in stems]
+    return Marks(best, stems, _rests(mask, system, stems), tip_s, under_note, _hollow_slashes(mask, system))
+
+
+def estimate_style(pages: list[Marks]) -> Style | None:
+    """The video's stem style from per-page reads without a style: the side with the most long stems, the median tip
+    offset and the majority under-note flag of the pages on that side. None if no page shows TAB-style stems."""
+    counts: dict[str, int] = {}
+    for m in pages:
+        if m.side:
+            counts[m.side] = counts.get(m.side, 0) + sum(not st.short for st in m.stems)
+    if not counts:
+        return None
+    side = max(counts, key=counts.get)
+    on = [m for m in pages if m.side == side]
+    return Style(side, float(np.median([m.tip_s for m in on])), sum(m.under_note for m in on) * 2 >= len(on))
+
+
+def _flipped(system: System, h: int) -> System:
+    ys = [h - 1 - y for y in reversed(system.string_y)]
+    return System(ys, system.s, system.x0, system.x1, system.bars, None, system.barlines, system.span)
+
+
+def _stems(mask: np.ndarray, system: System, style: Style | None) -> tuple[list[Stem], float, bool] | None:
+    """Stems leaving the staff downwards (callers flip the mask for the upper side), the tip offset in s and the
+    under-note flag; None if the page alone shows too few long stems and no style is given."""
+    s = system.s
+    h, w = mask.shape
+    y0, y5 = system.string_y[0], system.string_y[-1]
+    r0, r1 = max(0, int(y0)), min(h, int(y5 + layout.STEM_REACH_S * s))
+    x0, x1 = max(0, system.x0), min(w, system.x1 + 1)
+    band = mask[r0:r1, x0:x1].astype(np.uint8)
+    for a, b in system.barlines:                 # barline columns never hold stems
+        pad = int(round(layout.STEM_BARLINE_PAD_S * s))
+        band[:, max(0, a - x0 - pad):max(0, b - x0 + pad + 1)] = 0
+    vertical = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((ink.odd(layout.STEM_MIN_S * s), 1), np.uint8))
+    n, vlabels, stats, _ = cv2.connectedComponentsWithStats(vertical, connectivity=8)
+    cands = []                                   # (x0, top, width, bottom, label)
+    for k in range(1, n):
+        cx, cy, cw, ch, _ = stats[k]
+        if cw <= layout.STEM_MAX_W_S * s and cy + ch - 1 + r0 > y5 + layout.STEM_BELOW_S * s:
+            cands.append((cx + x0, cy + r0, cw, cy + ch - 1 + r0, k))
+    if style is None:
+        # long stems (starting near the staff) define the tip row; letters or text further out never start near it
+        long_ = [c for c in cands if c[1] <= y5 + layout.STEM_SHORT_TOP_S * s]
+        if len(long_) < layout.STEM_MIN_COUNT:
+            return None
+        tip_row = float(np.median([c[3] for c in long_]))
+        # stems start right under their note (dream, summer, chauchau) or all below the staff (mishiranu); only in
+        # the first style does a gap above the stem top mean "no note" (stem-only tie)
+        under_note = float(np.median([c[1] for c in long_])) <= y5 + layout.STEM_UNDER_NOTE_S * s
+    else:
+        tip_row, under_note = y5 + style.tip_s * s, style.under_note
+    stems = [c for c in cands if abs(c[3] - tip_row) <= layout.STEM_TIP_TOL_S * s]
+    marks = _without_lines(mask, s)
+    probe = cv2.dilate(marks.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0   # 1-px tolerance for the ray probes
+    strokes = np.zeros(mask.shape, bool)         # the accepted stems: an X's height is measured without its stem
+    strokes[r0:r1, x0:x1] = np.isin(vlabels, [c[4] for c in stems])
+    strokes = cv2.dilate(strokes.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0   # stem edges, beam junctions
+    digits = _digit_pixels(probe & ~strokes, system.string_y, s)
+    xmap = np.where(digits, 0, _x_response(probe, s))
+    out = []
+    for cx, top, cw, bottom, _ in stems:
+        x = cx + (cw - 1) / 2
+        short = top > y5 + layout.STEM_SHORT_TOP_S * s
+        beams = _beams(mask, x, cw, bottom, s)
+        dots = _dots(marks, x, cw, bottom, s)
+        head = "note" if short else _head(marks, probe, xmap, digits, system, x, top, s, under_note)
+        value = 2 if short else VALUES.get(beams)
+        out.append(Stem(x, top, bottom, "below", short, beams, dots, head, value, 1.0 if value else 0.0))
+    out.sort(key=lambda st: st.x)
+    log.debug("Stems: %d, tip row %.0f", len(out), tip_row)
+    return out, (tip_row - y5) / s, under_note
+
+
+def _without_lines(mask: np.ndarray, s: float) -> np.ndarray:
+    """Ink minus staff lines and beams (horizontal runs >= 0.8 s)."""
+    u = mask.astype(np.uint8)
+    lines = cv2.morphologyEx(u, cv2.MORPH_OPEN, np.ones((1, ink.odd(layout.LINE_REMOVE_S * s)), np.uint8))
+    return (u > 0) & (lines == 0)
+
+
+def _beams(mask: np.ndarray, x: float, cw: int, tip: int, s: float) -> int:
+    """Beams/flags: separate horizontal ink runs >= BEAM_MIN_S thick touching the stem within BEAM_REACH_S of its tip,
+    counted on each side; the larger count wins (ADR 0004 §1)."""
+    h, w = mask.shape
+    reach = int(round(layout.BEAM_REACH_S * s))
+    strip = max(2, int(round(layout.BEAM_STRIP_S * s)))
+    rows = slice(max(0, tip - reach), min(h, tip + 2))
+    best = 0
+    for lo, hi in ((int(x - cw / 2) - strip, int(x - cw / 2)), (int(x + cw / 2) + 1, int(x + cw / 2) + 1 + strip)):
+        lo, hi = max(0, lo), min(w, hi)
+        if hi - lo < 2:
+            continue
+        filled = mask[rows, lo:hi].mean(axis=1) >= layout.BEAM_FILL
+        thick = layout.BEAM_MIN_S * s
+        runs = [b - a + 1 for a, b in _runs(filled)]
+        best = max(best, sum(1 for r in runs if r >= thick))
+    return best
+
+
+def _dots(marks: np.ndarray, x: float, cw: int, tip: int, s: float) -> int:
+    """Augmentation dot: a small blob DOT_DX_S right of the stem, from DOT_ABOVE_S above the tip (inside a beamed
+    group the dot sits above the beam, dream t=105 s: 0.76 s) to DOT_BELOW_S below it. The window starts 2 px past
+    the stem's edge (its edge pixels are not a dot) and the blob is roughly round."""
+    h, w = marks.shape
+    xa, xb = int(np.ceil(x + cw / 2)) + 2, int(x + layout.DOT_DX_S[1] * s)
+    ya, yb = int(tip - layout.DOT_ABOVE_S * s), int(tip + layout.DOT_BELOW_S * s)
+    win = marks[max(0, ya):min(h, yb), max(0, xa):min(w, xb)].astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(win, connectivity=8)
+    lo, hi = layout.DOT_SIZE_S[0] * s, layout.DOT_SIZE_S[1] * s
+    return int(any(lo <= stats[k, 2] <= hi and lo <= stats[k, 3] <= hi and 0.5 <= stats[k, 2] / stats[k, 3] <= 2
+                   for k in range(1, n)))
+
+
+def _head(marks: np.ndarray, probe: np.ndarray, xmap: np.ndarray, digits: np.ndarray, system: System, x: float,
+          top: int, s: float, under_note: bool) -> str:
+    """What sits at the stem's top end: a fret ("note"), a strum slash, a muted X, or nothing (stem-only tie).
+
+    Probes on the line-free ink (the stem itself kept): a slash is a straight stroke leaving the stem top up and to
+    the right at 30-70 degrees for SLASH_LEN_S, its middle off the string lines (a "7" is centred on its line, §4.3
+    guard); an X is a point off the lines near the stem top (X centres sit up to 0.5 s beside the stem, dream
+    t=113 s) whose four diagonal arms are all ink. Otherwise ink
+    right above the stem is a note; in the under-note style no ink within HEAD_GAP_S above is a stem-only tie.
+    A digit box within HEAD_GAP_S above the stem top decides "note" first (tie arcs leave digits as long strokes).
+    """
+    lines = system.string_y
+    h, w = marks.shape
+    dx = int(round(layout.STEM_EVENT_DX_S * s))
+    above = digits[max(0, int(top - layout.HEAD_GAP_S * s)):max(0, top), max(0, int(x) - dx):min(w, int(x) + dx + 1)]
+    if above.any():                              # a digit right above the stem: a note, whatever strokes leave it
+        return "note"
+    if _x_near(xmap, lines, x, top, s):          # first: a run of touching X's also holds an up-right ray
+        return "muted"
+    if _slash_from(probe, digits, lines, x, top, s):
+        return "slash"
+    ya = max(0, int(lines[0] - layout.HEAD_ABOVE_S * s))
+    col = marks[ya:max(ya, top - 1), max(0, int(x) - dx):min(w, int(x) + dx + 1)]
+    rows = np.flatnonzero(col.sum(axis=1) >= max(1, layout.HEAD_MIN_PX))
+    if not len(rows):
+        return "none"
+    if under_note and (top - 1 - ya) - rows[-1] > layout.HEAD_GAP_S * s:
+        return "none"                            # stems start under their note; nothing right above = stem-only tie
+    return "note"
+
+
+def _ray(probe: np.ndarray, x0: float, y0: float, angle: float, start: float, length: float) -> float:
+    """Inked fraction of the ray from (x0, y0) at `angle` degrees (counter-clockwise from +x, y up), from `start` to
+    `length` px along it."""
+    h, w = probe.shape
+    t = np.arange(start, length + 1)
+    xs = np.round(x0 + t * np.cos(np.radians(angle))).astype(int)
+    ys = np.round(y0 - t * np.sin(np.radians(angle))).astype(int)
+    ok = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+    return float(probe[ys[ok], xs[ok]].mean()) if ok.any() else 0.0
+
+
+def _off_line(lines: list[float], y: float, s: float) -> bool:
+    return min(abs(y - ly) for ly in lines) > layout.HEAD_ON_LINE_S * s
+
+
+def _slash_from(probe: np.ndarray, digits: np.ndarray, lines: list[float], x: float, top: int, s: float) -> bool:
+    """A straight stroke from the stem top up-right at HEAD_SLASH_ANGLE for SLASH_LEN_S, its middle off the lines and
+    not inside a digit (a "2" or "7" right above the stem holds such a stroke too, summer t=21 s)."""
+    length = layout.SLASH_LEN_S * s
+    for dy in range(-int(layout.SLASH_START_S * s), int(layout.SLASH_START_S * s) + 1):
+        for angle in range(int(layout.HEAD_SLASH_ANGLE[0]), int(layout.HEAD_SLASH_ANGLE[1]) + 1, 5):
+            if _ray(probe, x, top + dy, angle, 0, length) >= layout.SLASH_FILL:
+                mid_y = top + dy - length / 2 * np.sin(np.radians(angle))
+                mid_x = int(round(x + length / 2 * np.cos(np.radians(angle))))
+                inside = (0 <= int(mid_y) < digits.shape[0] and 0 <= mid_x < digits.shape[1]
+                          and digits[int(mid_y), mid_x])
+                if _off_line(lines, mid_y, s) and not inside:
+                    return True
+    return False
+
+
+def _x_response(probe: np.ndarray, s: float) -> np.ndarray:
+    """Per pixel, the smallest inked fraction of the four diagonal arms (X_ARM_S long, from 2 px out) around it."""
+    h, w = probe.shape
+    arm = max(2, int(round(layout.X_ARM_S * s)))
+    pad = arm + 3
+    padded = np.zeros((h + 2 * pad, w + 2 * pad), np.float32)
+    padded[pad:pad + h, pad:pad + w] = probe
+    diag = np.full((h, w), np.inf, np.float32)
+    for sx, sy in ((1, -1), (-1, -1), (-1, 1), (1, 1)):
+        acc = np.zeros((h, w), np.float32)
+        for d in range(2, 2 + arm):
+            acc += padded[pad + sy * d:pad + sy * d + h, pad + sx * d:pad + sx * d + w]
+        diag = np.minimum(diag, acc / arm)
+    return diag
+
+
+def _digit_pixels(pieces: np.ndarray, lines: list[float], s: float) -> np.ndarray:
+    """Boxes of digit-like components of `pieces` (stems removed): DIGIT_HEIGHT_S tall and centred on a string line
+    (§4.3: digits are centred on their line). Neither a slash nor an X is read inside one (a bold "5" holds four
+    diagonals; dream's muted X's are centred 0.3 s off their line)."""
+    k = max(1, int(round(layout.DIGIT_OPEN_S * s)))      # cuts thin tie arcs off the digits they leave (summer t=21 s)
+    opened = cv2.morphologyEx(pieces.astype(np.uint8), cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+    heights = stats[:, cv2.CC_STAT_HEIGHT]
+    centres = stats[:, cv2.CC_STAT_TOP] + (heights - 1) / 2
+    on_line = np.min(np.abs(centres[:, None] - np.asarray(lines)[None, :]), axis=1) <= layout.HEAD_ON_LINE_S * s
+    digit = on_line & (heights >= layout.DIGIT_HEIGHT_S[0] * s) & (heights <= layout.DIGIT_HEIGHT_S[1] * s)
+    digit[0] = False
+    out = np.zeros(pieces.shape, bool)
+    for k in np.flatnonzero(digit):              # the whole box: a probe point may fall between a digit's strokes
+        bx, by, bw, bh, _ = stats[k]
+        out[by:by + bh, bx:bx + bw] = True
+    return out
+
+
+def _x_near(xmap: np.ndarray, lines: list[float], x: float, top: int, s: float) -> bool:
+    """An X: a centre off the lines within X_DX_S of the stem and X_ABOVE_S above / X_BELOW_S below its top whose
+    four diagonal arms are all ink (X_FILL)."""
+    h, w = xmap.shape
+    xa, xb = max(0, int(x - layout.X_DX_S * s)), min(w, int(x + layout.X_DX_S * s) + 1)
+    for cy in range(max(0, int(top - layout.X_ABOVE_S * s)), min(h, int(top + layout.X_BELOW_S * s) + 1)):
+        if _off_line(lines, cy, s) and xmap[cy, xa:xb].max() >= layout.X_FILL:
+            return True
+    return False
+
+
+def _rests(mask: np.ndarray, system: System, stems: list[Stem]) -> list[Rest]:
+    """Rests inside the staff: candidates by shape, type from the `rest` reference group (shape rule as fallback).
+
+    Candidates: components of the ink with staff lines removed except where ink crosses them (a rest crossing a line
+    stays whole), inside the staff band, away from stems and stem tops (a mark there is the stem's head), barlines
+    and the clef zone at the staff start.
+    - solid bar (fill >= REST_BLOCK_FILL, REST_BLOCK_W_S wide, REST_BLOCK_H_S tall): hanging from a line = whole (1),
+      sitting on a line = half (2);
+    - flag/zigzag rest (REST_H_S tall, REST_W_S wide, fill REST_FILL, stroke >= REST_STROKE_S): wide top and narrow
+      bottom (bottom quarter < REST_TAPER x the wider of the top two quarters) = flagged rest, 8th below REST_16_H_S,
+      else 16th; bottom quarter >= REST_WIDEN x the top one = quarter (summer: 0.35 -> 0.63 s; 8th/16th:
+      0.7 -> 0.3 s); centred REST_CENTRE_S below the top line (a bend arrow above the staff is not a rest).
+    """
+    s = system.s
+    h, w = mask.shape
+    y0, y5 = system.string_y[0], system.string_y[-1]
+    r0, r1 = max(0, int(y0 - layout.REST_BAND_S * s)), min(h, int(y5 + layout.REST_BAND_S * s) + 1)
+    start = system.barlines[0][1] if system.barlines else system.x0   # lines may run past the edge line (chauchau)
+    c0, c1 = max(0, int(start + layout.REST_CLEF_ZONE_S * s)), min(w, system.x1 + 1)
+    if c1 <= c0:
+        return []
+    band = _crossing_marks(mask, s)[r0:r1, c0:c1].astype(np.uint8)
+    pad = int(round(layout.STEM_BARLINE_PAD_S * s))
+    for a, b in system.barlines:
+        band[:, max(0, a - c0 - pad):max(0, b - c0 + pad + 1)] = 0
+    gap = int(round(layout.REST_STEM_GAP_S * s))
+    for st in stems:
+        band[:, max(0, int(st.x) - c0 - gap):max(0, int(st.x) - c0 + gap + 1)] = 0
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(band, connectivity=8)
+    marks = _without_lines(mask, s)
+    out = []
+    for k in range(1, n):
+        bx, by, bw, bh, area = stats[k]
+        if bx == 0:
+            continue                               # cut by the clef zone: part of the clef or time signature
+        fill = area / (bw * bh)
+        top, bottom = by + r0, by + bh - 1 + r0
+        grow = layout.REST_STEM_TOP_S * s        # a mark at a stem's top end is that stem's head (slash, X, digit)
+        if any(bx + c0 - grow <= st.x <= bx + c0 + bw - 1 + grow and top - grow <= st.top <= bottom + grow
+               for st in stems):
+            continue
+        value = None
+        if (fill >= layout.REST_BLOCK_FILL and layout.REST_BLOCK_W_S[0] * s <= bw <= layout.REST_BLOCK_W_S[1] * s
+                and layout.REST_BLOCK_H_S[0] * s <= bh <= layout.REST_BLOCK_H_S[1] * s):
+            if min(abs(top - y) for y in system.string_y) <= layout.REST_ON_LINE_S * s:
+                value = 1
+            elif min(abs(bottom - y) for y in system.string_y) <= layout.REST_ON_LINE_S * s:
+                value = 2
+            else:
+                continue
+        elif (layout.REST_H_S[0] * s <= bh <= layout.REST_H_S[1] * s
+              and layout.REST_W_S[0] * s <= bw <= layout.REST_W_S[1] * s
+              and layout.REST_FILL[0] <= fill <= layout.REST_FILL[1]
+              and layout.REST_CENTRE_S[0] * s <= (top + bottom) / 2 - y0 <= layout.REST_CENTRE_S[1] * s):
+            sub = (labels[by:by + bh, bx:bx + bw] == k).astype(np.uint8)
+            if cv2.distanceTransform(sub, cv2.DIST_L2, 3).max() * 2 < layout.REST_STROKE_S * s:
+                continue
+            q = max(1, bh // 4)
+            widths = []
+            for i in range(4):
+                cols = np.flatnonzero(sub[i * q:(i + 1) * q if i < 3 else bh].any(axis=0))
+                widths.append(cols[-1] - cols[0] + 1 if len(cols) else 0)
+            if widths[3] < layout.REST_TAPER * max(widths[0], widths[1]):
+                value = 8 if bh < layout.REST_16_H_S * s else 16
+            elif widths[3] >= layout.REST_WIDEN * widths[0]:
+                value = 4
+            else:
+                continue                           # e.g. one side of a ring around a fret (dream t=113 s)
+        else:
+            continue
+        # the type comes from the 'rest' reference group (rendered + harvested crops); the shape rule above stays
+        # the fallback when the match is not confident (whole vs half is always the line contact: both are 'block')
+        crop = (labels[by:by + bh, bx:bx + bw] == k).astype(np.uint8)
+        m = glyphs.match(crop, "rest")
+        confidence, doubt = m.score, ""
+        if m.confident:
+            if m.label != "block":
+                value = int(m.label)
+            elif value not in (1, 2):
+                continue                           # a bar-shaped match where no bar rest is: not a rest
+        elif (m.label == "block") != (value in (1, 2)) or (m.label != "block" and int(m.label) != value):
+            # the shape rule's value stands, but never silently against the references (cr-frets W1)
+            doubt = (f"[rhythm] rest read as {value} by shape, references say {m.label} ({m.score:.2f}, "
+                     "not confident)")
+        box = (bx + c0, top, bx + c0 + bw - 1, bottom)
+        out.append(Rest(box[0] + (bw - 1) / 2, (top + bottom) / 2, box, value, confidence,
+                        _rest_dot(marks, box, s), doubt))
+    out.sort(key=lambda r: r.x)
+    return out
+
+
+def _rest_dot(marks: np.ndarray, box: tuple[int, int, int, int], s: float) -> int:
+    """Augmentation dot of a rest: a blob of REST_DOT_SIZE_S, roughly round, its left edge REST_DOT_DX_S right of the
+    rest's box and its centre within REST_DOT_DY_S of the rest's centre height (qa-staff: summer p54)."""
+    h, w = marks.shape
+    xa, xb = int(box[2] + layout.REST_DOT_DX_S[0] * s), int(box[2] + layout.REST_DOT_DX_S[1] * s)
+    cy = (box[1] + box[3]) / 2
+    ya, yb = int(cy - layout.REST_DOT_DY_S * s - layout.REST_DOT_SIZE_S[1] * s), int(cy + (layout.REST_DOT_DY_S +
+                                                                                      layout.REST_DOT_SIZE_S[1]) * s)
+    win = marks[max(0, ya):min(h, yb), max(0, xa):min(w, xb)].astype(np.uint8)
+    n, _, stats, cents = cv2.connectedComponentsWithStats(win, connectivity=8)
+    lo, hi = layout.REST_DOT_SIZE_S[0] * s, layout.REST_DOT_SIZE_S[1] * s
+    return int(any(lo <= stats[k, 2] <= hi and lo <= stats[k, 3] <= hi and 0.5 <= stats[k, 2] / stats[k, 3] <= 2
+                   and stats[k, 0] <= (layout.REST_DOT_DX_S[1] - layout.REST_DOT_DX_S[0]) * s
+                   and abs(cents[k][1] + max(0, ya) - cy) <= layout.REST_DOT_DY_S * s for k in range(1, n)))
+
+
+def _hollow_slashes(mask: np.ndarray, system: System) -> list[tuple[float, float, int, int]]:
+    """Hollow slash heads (ADR 0004 §4, mishiranu p39), found by their counter in the ink with its string lines (the
+    head's outline and the lines it crosses enclose it): a blank area HOLLOW_H_S tall, HOLLOW_W_S wide, at least
+    HOLLOW_HOLE_S (s^2), only HOLLOW_ROW_W_S wide per row (the gap between two neighbouring slashes is wider), centred
+    at least HOLLOW_OFF_LINE_S off every line (digit counters sit on their line) and rising to the right (its left
+    end lower by HOLLOW_SLANT of its height). Returns the counter box (x0, y1, x1, y0): its lower-left corner is
+    where a stem would join the head."""
+    s = system.s
+    lines = system.string_y
+    h, w = mask.shape
+    r0, r1 = max(0, int(lines[0] - layout.REST_BAND_S * s)), min(h, int(lines[-1] + layout.REST_BAND_S * s) + 1)
+    c0, c1 = max(0, system.x0), min(w, system.x1 + 1)
+    ink = mask[r0:r1, c0:c1]
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((~ink).astype(np.uint8), connectivity=4)
+    # the head's own outline joins its two sides; two neighbouring slashes are separate marks inside the staff band
+    _, parts = cv2.connectedComponents(_lines_blanked(ink, lines, r0, s).astype(np.uint8), connectivity=8)
+    out = []
+    for k in range(1, n):
+        bx, by, bw, bh, area = stats[k]
+        if bx == 0 or by == 0 or bx + bw >= ink.shape[1] or by + bh >= ink.shape[0]:
+            continue                                       # open to the border: not a counter
+        if not (layout.HOLLOW_H_S[0] * s <= bh <= layout.HOLLOW_H_S[1] * s
+                and layout.HOLLOW_W_S[0] * s <= bw <= layout.HOLLOW_W_S[1] * s
+                and area >= layout.HOLLOW_HOLE_S * s * s):
+            continue
+        cy = by + r0 + bh / 2
+        if min(abs(cy - y) for y in lines) < layout.HOLLOW_OFF_LINE_S * s:
+            continue
+        sub = labels[by:by + bh, bx:bx + bw] == k
+        widths = sub.sum(axis=1)
+        if not layout.HOLLOW_ROW_W_S[0] * s <= float(np.median(widths[widths > 0])) <= layout.HOLLOW_ROW_W_S[1] * s:
+            continue
+        ys, xs = np.nonzero(sub)
+        if ys[xs <= xs.min() + 1].mean() - ys[xs >= xs.max() - 1].mean() < layout.HOLLOW_SLANT * bh:
+            continue                                       # it must rise to the right
+        row = by + bh // 2
+        inside = np.flatnonzero(labels[row, bx:bx + bw] == k) + bx
+        left = np.flatnonzero(parts[row, :inside.min()])
+        right = np.flatnonzero(parts[row, inside.max() + 1:])
+        if not len(left) or not len(right) or parts[row, left[-1]] != parts[row, inside.max() + 1 + right[0]]:
+            continue                                       # bounded by two different marks, not one outline
+        out.append((float(bx + c0), float(by + r0 + bh - 1), int(bx + c0 + bw - 1), int(by + r0)))
+    return out
+
+
+def _lines_blanked(ink: np.ndarray, lines: list[float], r0: int, s: float) -> np.ndarray:
+    """A copy of `ink` (rows from page row r0) without its string-line pixels; a line pixel stays where a mark
+    crosses (ink just above and just below, +-2 px sideways for a slanted stroke). Short horizontal strokes off the
+    lines (an arc's top, a head's edge) stay, unlike in _crossing_marks."""
+    out = ink.copy()
+    half = max(1, int(round(layout.HOLLOW_LINE_S * s)))
+    near = np.ones((1, 5), np.uint8)
+    for y in lines:
+        a, b = int(round(y)) - half - r0, int(round(y)) + half - r0
+        if a - 3 < 0 or b + 4 > out.shape[0]:
+            continue
+        above = cv2.dilate(ink[a - 3:a].any(axis=0).astype(np.uint8)[None], near)[0] > 0
+        below = cv2.dilate(ink[b + 1:b + 4].any(axis=0).astype(np.uint8)[None], near)[0] > 0
+        out[a:b + 1] &= above & below
+    return out
+
+
+def _crossing_marks(mask: np.ndarray, s: float) -> np.ndarray:
+    """Ink minus staff lines, except where ink continues straight above and below the line (a crossing mark)."""
+    u = mask.astype(np.uint8)
+    lines = cv2.morphologyEx(u, cv2.MORPH_OPEN, np.ones((1, ink.odd(layout.LINE_REMOVE_S * s)), np.uint8)) > 0
+    t = max(2, int(round(layout.REST_CROSS_S * s)))
+    up = np.zeros_like(mask)
+    up[t:] = mask[:-t]
+    down = np.zeros_like(mask)
+    down[:-t] = mask[t:]
+    return (mask & ~lines) | (lines & up & down)
+
+
+def _runs(on: np.ndarray) -> list[tuple[int, int]]:
+    d = np.diff(np.r_[0, on.astype(np.int8), 0])
+    return list(zip(np.flatnonzero(d == 1).tolist(), (np.flatnonzero(d == -1) - 1).tolist()))
+
+
+DOT_FACTOR = {0: 1.0, 1: 1.5, 2: 1.75}
+SIXTEENTHS = {4: 4, 8: 2, 16: 1, 32: 0.5}     # stem value -> 16ths
+
+
+def long_note_duration(ringed: bool, stem: str | None, beams: int, dots: int, alone: bool, bar_len: float,
+                       others: float | None, rings_in_video: bool) -> tuple[float, list[str]]:
+    """Duration in 16ths of an event by the ring + stem table (architecture §4.4 "Long notes: ring + stem").
+
+    Args:
+        ringed: The event's notes are drawn inside a ring (RawEvent.ringed; a ringed chord is one event).
+        stem: "none" (no stem where the video draws stems), "short" (detached short stem, no beam/flag), "full"
+            (long stem), or None when there is no readable stem evidence (no TAB-style stems on this page).
+        beams: Beams/flags on a full stem.
+        dots: Augmentation dots.
+        alone: The event is the only event (note or rest) of its bar.
+        bar_len: Length of the bar in 16ths (16 in 4/4, 12 in 3/4).
+        others: Sum of the bar's other events in 16ths, None if not known yet.
+        rings_in_video: The video draws rings somewhere (then a missing ring on a long note is worth a WARNING).
+
+    Returns:
+        (duration in 16ths, [rhythm] WARNING texts without the location, which the caller adds).
+
+    Rules: ringed or not, no stem -> fills the bar ("fills" = bar_len: whole in 4/4, dotted half in 3/4, the latter
+    an inference); short stem -> half, dotted half with a dot. Ringed + full stem -> the reading (ring: fills the bar
+    if alone, else half; stem: its beams) that completes the bar; if neither or both do, the stem, with a WARNING
+    naming both. No stem evidence -> bar population: alone fills the bar, else half. With stem evidence the population
+    is only a cross-check: one WARNING on a mismatch, the stem reading stays. Not ringed + full stem -> the stem.
+    """
+    factor = DOT_FACTOR.get(dots, 1.0)
+    half = 8 * factor
+    if stem is None:
+        return (bar_len if alone else half), []
+    if stem == "full":
+        stem_reading = SIXTEENTHS.get(4 * 2 ** beams, 0.5) * factor
+        if not ringed:
+            return stem_reading, []
+        ring_reading = bar_len if alone else half
+        fits = [r for r in (ring_reading, stem_reading) if others is not None and others + r == bar_len]
+        chosen = fits[0] if len(fits) == 1 else stem_reading
+        return chosen, [f"[rhythm] ringed note with a full stem: ring reads {ring_reading:g}, stem reads "
+                        f"{stem_reading:g} 16ths; {chosen:g} used"]
+    warnings = []
+    reading = bar_len if stem == "none" else half
+    if alone != (stem == "none"):
+        warnings.append(f"[rhythm] {'no stem' if stem == 'none' else 'short stem'} reads {reading:g} 16ths, but the "
+                        f"note {'is not' if stem == 'none' else 'is'} alone in its bar; stem reading kept")
+    if not ringed and rings_in_video:
+        warnings.append(f"[rhythm] long note without a ring ({'no stem' if stem == 'none' else 'short stem'}) in a "
+                        f"video that draws rings; read as {reading:g} 16ths")
+    return reading, warnings
+
+
+LENGTH_VALUE = {24: (1, 1), 16: (1, 0), 14: (2, 2), 12: (2, 1), 8: (2, 0), 7: (4, 2), 6: (4, 1), 4: (4, 0),
+                3: (8, 1), 2: (8, 0), 1.5: (16, 1), 1: (16, 0), 0.5: (32, 0)}     # 16ths -> (note value, dots)
+
+
+@dataclass
+class EventMark:
+    """Rhythm reading of one event (becomes its recognize.RhythmMark in mark_bars)."""
+    value: int | None                # 1, 2, 4, 8, 16, 32; None = unreadable
+    dots: int = 0
+    rest: bool = False
+    warnings: list[str] = field(default_factory=list)   # [rhythm] texts without the location
+    confidence: float = 1.0          # the stem's / rest's measured confidence
+    fixed: bool = False              # from long_note_duration (ring / long-note rules)
+
+
+def event_marks(bars: list, marks: Marks, s: float, bar_len: float | list[float],
+                rings_in_video: bool) -> list[list[EventMark]]:
+    """Assign one system's stems and rests to its events by x and read each event's value (ADR 0004 §1, §4.4).
+
+    Args:
+        bars: The system's bars; each has `.events` with `.x`, `.kind` ("notes" | "rest" | "slash" | "tie") and
+            `.ringed`.
+        marks: read_marks of the system.
+        s: Line spacing.
+        bar_len: Bar length in 16ths (16 in 4/4, 12 in 3/4), or one per bar (each bar's own meter).
+        rings_in_video: The video draws rings somewhere (long_note_duration).
+
+    Returns:
+        Per bar, per event, its EventMark. A rest event takes the nearest typed rest within STEM_EVENT_DX_S; another
+        event the nearest stem. One stem serves one event: an event whose nearest stem is nearer to another event is
+        unreadable (WARNING), and a second stem within reach is named in a WARNING. An unringed event with a full stem
+        takes the stem's value (none for >= 4 beams/flags: WARNING); ringed events and events with a short or no stem
+        go through long_note_duration (fixed); an unringed event without TAB-style stems on the page is unreadable.
+    """
+    reach = layout.STEM_EVENT_DX_S * s
+    owner: dict[int, object] = {}                # id(stem) -> the event nearest to it
+    for e in (e for bar in bars for e in bar.events if e.kind != "rest"):
+        stem = _nearest(marks.stems, e.x, reach)
+        if stem is not None and (id(stem) not in owner or abs(e.x - stem.x) < abs(owner[id(stem)].x - stem.x)):
+            owner[id(stem)] = e
+    out = []
+    lengths = bar_len if isinstance(bar_len, list) else [bar_len] * len(bars)
+    for bar, bar_len in zip(bars, lengths):
+        found = [_nearest(marks.rests if e.kind == "rest" else marks.stems, e.x, reach) for e in bar.events]
+        plain = [_plain(e.kind, item, bar_len) for e, item in zip(bar.events, found)]
+        row = []
+        for k, (e, item) in enumerate(zip(bar.events, found)):
+            if e.kind == "rest":
+                row.append(EventMark(item.value, item.dots, True, [item.doubt] if item.doubt else [], item.confidence)
+                           if item is not None else EventMark(None, 0, True, confidence=0.0))
+                continue
+            if item is not None and owner.get(id(item)) is not e:
+                text = (f"[rhythm] the stem at x={item.x:.0f} belongs to the event at x={owner[id(item)].x:.0f}; "
+                        "value unreadable")
+                row.append(EventMark(None, warnings=[text], confidence=0.0))
+                continue
+            warnings = []
+            second = [st for st in marks.stems if st is not item and abs(st.x - e.x) <= reach
+                      and owner.get(id(st)) in (None, e)]
+            if item is not None and second:
+                warnings.append(f"[rhythm] stems at x={item.x:.0f} and x={second[0].x:.0f} are both within reach; "
+                                f"the nearer (x={item.x:.0f}) is used")
+            stem = "none" if item is None else "short" if item.short else "full"
+            if marks.side is None:
+                stem = None
+            if stem == "full" and not e.ringed:
+                if item.value is None:
+                    warnings.append(f"[rhythm] stem with {item.beams} beams/flags; value unreadable")
+                row.append(EventMark(item.value, item.dots, False, warnings,
+                                     item.confidence if item.value is not None else 0.0))
+                continue
+            if stem is None and not e.ringed:
+                row.append(EventMark(None, warnings=warnings, confidence=0.0))
+                continue
+            rest_of_bar = plain[:k] + plain[k + 1:]
+            others = None if any(p is None for p in rest_of_bar) else float(sum(rest_of_bar))
+            length, more = long_note_duration(e.ringed, stem, item.beams if item else 0, item.dots if item else 0,
+                                              len(bar.events) == 1, bar_len, others, rings_in_video)
+            warnings += more
+            value, dots = LENGTH_VALUE.get(length, (None, 0))
+            if value is None:
+                warnings.append(f"[rhythm] long note reads {length:g} 16ths, which is no single note value")
+            row.append(EventMark(value, dots, False, warnings, item.confidence if item else 1.0, value is not None))
+        out.append(row)
+    return out
+
+
+def _nearest(items: list[Stem] | list[Rest], x: float, reach: float) -> Stem | Rest | None:
+    near = [it for it in items if abs(it.x - x) <= reach]
+    return min(near, key=lambda it: abs(it.x - x)) if near else None
+
+
+def _plain(kind: str, item: Stem | Rest | None, bar_len: float) -> float | None:
+    """16ths of an event read from its stem or rest alone (no ring); None = not known without the bar context."""
+    if item is None or item.value is None:
+        return None
+    if kind == "rest" and item.value == 1:
+        return bar_len
+    return 16 / item.value * DOT_FACTOR.get(item.dots, 1.0)
+
+
+def _fret_above(frets: list[FretGlyph], stem: Stem, reach: float, s: float) -> bool:
+    """A note glyph within reach of the stem's x and within HEAD_GAP_S of its top: the stem is that note's (cr-frets
+    W2: parentheses or a ring around the digit can read as a muted X)."""
+    for g in frets:
+        if g.match is None or g.match.label not in NOTE_LABELS:
+            continue
+        gap = max(g.y - stem.top, stem.top - (g.y + g.h), 0)
+        if g.x - reach <= stem.x <= g.x + g.w + reach and gap <= layout.HEAD_GAP_S * s:
+            return True
+    return False
+
+
+def mark_bars(read: SystemRead, bars: list[RawBar], marks: Marks, bar_len: float | list[float],
+              rings_in_video: bool) -> None:
+    """Add the stem-defined events of one system to its bars and set every event's RhythmMark (WP5a, §4.3, §4.4).
+
+    A stem with a slash or muted-X head becomes a "slash" event, a stem without a head a "tie" (stem only) event,
+    unless a note event stands at its x (then it is that note's stem) or a fret glyph sits on its top (WARNING, no
+    event); every typed rest becomes a "rest" event. Unexplained marks within MARK_EVENT_CLEAR_S of an added event (up
+    to MARK_SLASH_REACH_S right of a slash, to a rest's dot) are dropped from its bar (recognize.warn_marks reports the
+    rest). [rhythm] WARNINGs carry the event's location (whether a bar's marks fill the meter is rhythm.py's).
+
+    Args:
+        read: The system's first-pass read (fret glyphs, location of messages).
+        bars: The system's finalized bars; their event lists are extended in place, kept in x order.
+        marks: read_marks of the system.
+        bar_len: Bar length in 16ths, or one per bar.
+        rings_in_video: The video draws rings somewhere.
+    """
+    s = read.system.s
+    reach = layout.STEM_EVENT_DX_S * s
+    notes_x = [e.x for bar in bars for e in bar.events if e.kind == "notes"]
+    added = []
+    for x0, y1, x1, _ in marks.hollow:
+        # a hollow head on a stem (its lower-left corner) is a half strum, without one a whole (ADR 0004 §4)
+        stem = next((st for st in marks.stems
+                     if abs(st.x - x0) <= reach and abs(st.top - y1) <= layout.HEAD_GAP_S * s), None)
+        if stem is not None:
+            stem.short, stem.head, stem.value = True, "slash", 2
+            continue
+        x = (x0 + x1) / 2
+        # one event per head: not where a note, a stem-made slash or an earlier hollow head already stands
+        taken = notes_x + [st.x for st in marks.stems if st.head in ("slash", "muted")] + [e.x for e, _ in added]
+        if not any(abs(other - x) <= reach for other in taken):
+            added.append((RawEvent(x, "slash", [], extent=(x0, x1)), x1 + layout.MARK_EVENT_CLEAR_S * s))
+    for stem in marks.stems:
+        if any(abs(x - stem.x) <= reach for x in notes_x):
+            continue
+        if stem.head == "note" or _fret_above(read.glyphs, stem, reach, s):
+            log.warning("%s: [note] stem with a note head but no fret read there; not converted", read.at(stem.x))
+            continue
+        right = layout.MARK_SLASH_REACH_S if stem.head in ("slash", "muted") else layout.MARK_EVENT_CLEAR_S
+        added.append((RawEvent(stem.x, "tie" if stem.head == "none" else "slash", [], muted=stem.head == "muted"),
+                      stem.x + right * s))
+    for r in marks.rests:
+        dot = (layout.REST_DOT_DX_S[1] + layout.REST_DOT_SIZE_S[1]) * s if r.dots else 0.0
+        added.append((RawEvent(r.x, "rest", []), max(r.x + layout.MARK_EVENT_CLEAR_S * s, r.box[2] + dot)))
+    for e, hi in added:
+        bar = next((b for b in bars if b.x0 <= e.x < b.x1), None)
+        if bar is None:
+            log.warning("%s: [note] %s event outside every bar; not converted", read.at(e.x), e.kind)
+            continue
+        bar.events = sorted(bar.events + [e], key=lambda ev: ev.x)
+        # the slash, X or rest glyph (and a rest's dot) is that event, not a mark; a slash rises up-right from its stem
+        lo = e.x - layout.MARK_EVENT_CLEAR_S * s
+        bar.unexplained = [x for x in bar.unexplained if not lo <= x <= hi]
+    for bar, row in zip(bars, event_marks(bars, marks, s, bar_len, rings_in_video)):
+        for e, m in zip(bar.events, row):
+            e.mark = RhythmMark(m.value, m.dots, None, m.rest, m.confidence, m.fixed)
+            for text in m.warnings:
+                log.warning("%s: %s", read.at(e.x), text)

@@ -1,0 +1,292 @@
+"""Layout constants: recognition thresholds, mostly ratios of the line spacing s or of the frame width.
+
+All geometry and recognition thresholds live here; no other module hardcodes them.
+"""
+from .paths import resource
+
+TIME_SIG = (4, 4)
+BPM_MIN, BPM_MAX = 20, 400             # a page-timing tempo is clamped to this range
+DEFAULT_BPM = 120                    # tempo when neither the user, the video text nor the page timing gives one
+
+# Page cut detection
+CUT_STABLE_RATIO = 0.1
+PAGE_SAMPLE_POS = (0.4, 0.5, 0.6)    # page fractions whose masks are ANDed; image from the middle one
+REPEAT_GAP_RATIO = 1.75              # interior page this many medians long = repeated page
+HELD_PAGE_RATIO = 1.5                # first/last page longer than this many medians -> WARNING
+
+# Glyph recognition
+SCORE_BLOCK = 256                    # crops scored per block (bounds the crops x references product)
+TEMPLATE_SIZE = (16, 24)             # (w, h) glyphs are resized to before correlation
+GLYPH_DIR = resource("gp8tab", "resources", "glyphs")
+
+# --- Generic staff detection and ink (ADR 0001, architecture §4.2/§6). Ratios of the line spacing s (*_S),
+# of the frame width (*_W), or dimensionless.
+# Line finding runs before s is known, so its kernels scale with the frame width.
+LINE_TOPHAT_W = 7 / 1920             # vertical top-hat height for line candidates (7 px at 1920; lines 1-4 px)
+LINE_WEAK_RATIO = 0.5                # end-sharing test uses this x LINE_MIN_CONTRAST (faint stretches of a line)
+LINE_MIN_CONTRAST = 30               # top-hat response of a line candidate pixel (40 missed the xmas top line)
+LINE_CLOSE_W = 0.03                  # horizontal closing that bridges the line breaks around fret digits
+LINE_MIN_W = 0.35                    # a line candidate row has a run at least this long
+LINE_MERGE_W = 2 / 1920              # candidate rows this close are one line (2 px at 1920)
+LINE_GAP_TOL = 0.12                  # gaps of one staff stay within this fraction of its first gap
+LINE_BRIDGE_S = 2.5                  # staff extent: line breaks up to this are bridged (tie stack: 1.8 s)
+NOTATION_MAX_GAP_S = 8.0             # a 5-line staff whose bottom is at most this far above the TAB belongs to it
+BARLINE_COVER = 0.95                 # a barline column is ink over this fraction of [top line, bottom line]
+BARLINE_END_S = 0.25                 # both ends of a barline lie within this of the outer lines (stems: 2.4 s)
+BARLINE_GAP_S = 0.1                  # ink gaps tolerated while following a barline to its ends
+BARLINE_MAX_W_S = 0.6                # a wider full-height column run is not a barline (thick final barline: 0.49 s)
+BARLINE_DRIFT_S = 0.08               # a barline's ink centre moves at most this over the staff (ring sides: 0.16 s)
+BARLINE_DRIFT_PAD_S = 0.3            # ... measured in a window this much wider than the run on each side
+BARLINE_ROWS = 0.8                   # ... where at least this fraction of the staff rows holds ink
+BARLINE_SEG_EXTRA_S = 0.12           # a row where the ink beside the run is wider by more (line, digit) is not bare
+BARLINE_TAIL_EXTRA_S = 0.06          # ... and, for the barline's extent, wider by more than this (merged digit stroke)
+BARLINE_GROUP_S = 1.0                # barlines closer than this form one group (double/final/repeat barlines)
+BAR_MIN_RATIO = 0.4                  # a segment narrower than this x the median bar width is not a bar
+INK_MIN = 40                         # minimum top-hat contrast of ink
+INK_LINE_RATIO = 0.5                 # ink contrast >= this x the median staff-line contrast of the frame
+INK_SAT_MAX = 40                     # ink is unsaturated (HSV S, OpenCV scale) ...
+INK_SAT_WINDOW_S = 3.0               # ... or no more saturated than the median of this window (digit-sized marks: 0.8-1.0 s)
+
+# --- Probe and page segmentation (ADR 0003, architecture §4.2/§6). Areas in units of the probe's digit ink area
+# (A_glyph), times in seconds, sizes in s or frame width.
+PROBE_FRAMES = 24
+PROBE_MIN_TAB = 0.25                 # fewer probe frames with a TAB system -> "No TAB staff found in this video." (D7)
+REGION_S = 1.0                       # staff region = system rows +- this (cut detection, slide test). ADR: 6 s, but
+                                     # live video above the staff gives persistent changes there (summer 1810: 4.6 A)
+SCAN_S_PX = 10                       # staff region masks are scaled so that s ~ this (>= 8: a 0.5 s glyph >= 4 px)
+CUT_GLYPHS = 0.25                    # a cut changes at least this many digit areas (grey-gated, video._change; ADR: 3).
+                                     # Gated noise in the region <= 0.1 A, keyframes 0; mishiranu 5299 changes one digit
+                                     # (0 -> 3) = 0.5 A ...
+PERSIST_S = 0.125                    # ... and the new image holds this long (3 frames at 24 fps)
+MERGE_GLYPHS = 0.25                  # adjacent segments whose 3-frame AND masks differ less are one page (<= CUT_GLYPHS)
+MIN_PAGE_SECONDS = 0.4               # shorter segments (transitions) are dropped
+GLYPH_FALLBACK_S2 = 0.15             # digit ink area in s^2 when the probe finds no digit (WARNING)
+SLIDE_MIN_SHIFT_W = 0.2              # a slide shifts the notation by at least this fraction of the width ...
+SLIDE_IOU = 0.6                      # ... and the overlap matches with this IoU (lines removed)
+SLIDES_MAX = 3                       # this many slides -> sideways error (marlboro, Phase 2)
+CURSOR_STEPS = 10                    # a full-height 1-px change column advancing this often in one page is a cursor
+CURSOR_HEIGHT = 0.8                  # ... covering this fraction of the staff-region height
+AND_LINE_KEEP = 0.7                  # page AND mask keeps less of its middle frame's staff-line ink -> WARNING
+TEXT_BAND_S = 6.0                    # text bands above/below the cut region, compared within a page
+TEXT_CHANGE_GLYPHS = 1.0             # a page whose text bands change by this many digit areas gets Page.text_change
+
+# --- Working resolution (ADR 0006): large notation is downscaled right after decoding (video.py only)
+WORK_S_MAX = 36                      # native s above this -> frames are downscaled ...
+WORK_S_TARGET = 32                   # ... by k = max(WORK_SCALE_MIN, WORK_S_TARGET / s); never upscaled
+WORK_SCALE_MIN = 0.4
+WORK_S_MIN = 20.5                    # native s below this -> upscaled (§5) + WARNING + end-of-run notice (§4); no refusal
+WORK_MAX_PIXELS = 3840 * 2160        # an upscaled working frame holds at most this many pixels (ADR 0006 §5)
+
+# --- Glyph matching (ADR 0002 §3/§4): confidence rule, hard floor, consensus clusters
+# The fret set's 'other' stroke references (tools/render_glyphs.py) are a secondary guard against line fragments;
+# the primary guard is the recognizer's geometric pre-filter (WP4).
+MATCH_MIN = 0.80        # confident: best score at least this ...
+MATCH_MARGIN = 0.08     # ... and this far above the best other label
+MATCH_FLOOR = 0.55      # below this a fret glyph is not guessed (lead decision D1)
+CLUSTER_MIN = 0.95      # consensus: crops this similar are renderings of the same glyph
+
+# --- Fret recognition (architecture §4.3, rules 1-12): ratios of the line spacing s (*_S), of the video's digit width
+# (*_W), or dimensionless
+FRET_REACH_S = 2.0              # rows read above the top / below the bottom line, so components are measured un-clipped
+LINE_OPEN_S = 0.8               # horizontal opening: staff lines and beams
+STEM_OPEN_S = 1.2               # vertical opening: stems and barlines (taken before the lines are removed)
+NOISE_OPEN_S = 0.06             # opening max(2, round(NOISE_OPEN_S * s)) against thin remnants
+DIGIT_H_S = (0.6, 1.05)         # pre-filter 1: height of the un-clipped component
+LINE_DIST_S = 0.25              # pre-filter 2: centre to its string line; slash: centre to the mid-line
+DIGIT_MAX_W_S = 1.0             # pre-filter 3: width ...
+DIGIT_MAX_ASPECT = 12           # ... and height / width
+DETACH_S = 0.15                 # pre-filter 3: no stem/barline ink this close above or below ...
+DETACH_COVER = 0.5              # ... under at least this fraction of the glyph's columns (a stem touching a digit's foot
+                                # covers 2-3 of its ~15 columns, dream t=8 s; a stem piece is covered fully)
+SIDE_CONTACT = 0.3              # a piece touching stem/barline ink on its side over this fraction of its height is the
+                                # rest of a larger glyph whose stroke was taken as a stem (dream clef letters) ...
+STEM_FROM_S = 1.5               # ... unless that ink is a stem leaving the glyph on one side only, this far (a '1' whose
+                                # stroke continues as its stem); a ring's side (dream circled '7') reaches out both ways
+CLEF_REACH_S = 4.0              # TAB clef: tall marks starting this close to the staff start ...
+CLEF_LINES = 4                  # ... that together cover this many string lines
+TIME_SIG_REACH_S = 2.0          # time signature (ADR 0005 §5): marks starting this close after a bar start ...
+TIME_SIG_LINES = 2              # ... covering at least this many string lines ...
+TIME_SIG_DIGIT_H_S = (0.9, 2.2) # ... as tall as two stacked digits of this height each
+BARLINE_INK_S = 0.4             # ink inside a barline centred this close to a line ...
+BARLINE_INK_H_S = 0.4           # ... and at least this tall (a ring-cut digit piece; not a barline serif) is warned
+BARLINE_PAD_S = 0.1             # pre-filter 4: barline group columns +- this
+SPLIT_MAX_W_S = 2.2             # a component up to this wide that fails only the width rule is tried as two digits
+PAIR_JOIN_W = 0.15              # two-digit fret (ADR 0002 §5): a gap below this x the video's digit width joins ...
+PAIR_SPLIT_W = 0.6              # ... above this splits; in between the column cue decides (stems, other strings)
+PAREN_GAP_S = 0.5               # '(' before / ')' after its digit (interstellar: 0.24-0.39 s, the line shows between)
+EVENT_X_TOL_S = 0.3             # tokens on different lines in one event
+STEM_X_S = 0.35                 # x tolerance between a stem and the fret token it belongs to (two-digit column cue)
+MARK_MIN_S = 0.2                # other marks this big in both directions are reported as unexplained ...
+ARC_ASPECT = 2.0                # ... except flat ones (width >= this x height): tie/slur arcs, not converted (§10)
+ARC_LINE_S = 0.1                # rule 13 (tie/slur arc on a line): rows this close to the line ...
+ARC_LINE_FILL = 0.6             # ... and this full are the line's own, removed before the tests
+ARC_END_DY = 0.35               # ... end points differ in y by at most this x their x-distance
+ARC_NOTE_GAP_S = 0.5            # ... and it starts this close to a confident fret on its line (chauchau p29: 0.24 s)
+END_WINDOW_MIN_S = 0.4          # narrowest end window tried (a '1' is 0.18-0.4 s wide)
+STEM_MAX_W_S = 0.3              # a vertical run wider than this is not a stem (barline groups are excluded separately)
+MARK_BAND_S = 0.5               # unexplained marks are reported from this far above the top to below the bottom line
+END_WINDOW_STABLE = 3           # a digit at one end of a wide component must read the same over this many widths
+STEM_GAP_S = 0.5                # rule 1: empty rows between a stem piece and the next ink of its column (knock-outs 0.2 s)
+JUNCTION_S = 0.06               # rows this close to the string line are a stem/line junction, not glyph shape
+ARC_BREAK_S = 0.03              # oversized boxes are re-opened max(1, round(ARC_BREAK_S * s)) px stronger
+PAREN_MAX_H_S = 1.3             # parentheses may be taller than digits (interstellar: 1.18 s); accepted only as '(' / ')'
+FRET_MAX = 24                   # frets above this are impossible (two-digit rule) and warned
+
+# --- Hidden barline (architecture §4.2/§4.4): a bar stands for m bars only with width AND a hiding fret column
+SPAN_BIN = 1.02                 # bar widths are grouped in 2 % bins to find the video's modal width
+SPAN_TOL = 0.15                 # the bar is m x the median of the other bars of its system +- this fraction ...
+SPAN_COLUMN_STRINGS = 5         # ... and a fret column with notes on at least this many strings ...
+SPAN_COLUMN_TOL = 0.15          # ... is centred within this x width/m of each expected inner barline
+
+# --- Rings (architecture §4.3 rule 12): a fret inside a ring is a long note (RawNote.ringed)
+RING_R_S = (0.05, 0.4)          # annulus around a fret: its half-size plus these (s) ...
+RING_SECTORS = 6                # ... with ink in at least this many of 8 x 45 deg sectors, N and S included
+RING_FRET_W_S = 0.3             # a digit-high component at least this wide, centred on a line, is never ring ink
+RING_COVER = 0.15               # ring ink over this share of an empty fret window inside a ring -> located WARNING
+RING_CUT_MAX = 0.1              # a fret glued to its ring that loses more than this of its ink to the cut is uncertain
+RING_CLOSE_S = 0.08             # rule 12b: closing of max(1, round(RING_CLOSE_S * s)) before looking for closed rings
+
+# --- Rhythm marks (WP5a, stems.py; ADR 0004 §1, architecture §4.4): ratios of the line spacing s (*_S) or plain
+STEM_REACH_S = 3.5               # stems are searched down to this far below the bottom line (tip row 2.4-2.5 s)
+STEM_MIN_S = 0.5                 # vertical opening that keeps stems (short half-note stems ~0.6 s) and drops beams
+STEM_BELOW_S = 1.5               # a stem candidate ends at least this far below the bottom line
+STEM_MIN_COUNT = 2               # fewer candidates: no TAB-style stems on this side
+STEM_TIP_TOL_S = 0.3             # stems end within this of the common tip row
+STEM_UNDER_NOTE_S = 0.3         # long stems whose median top is above bottom line + this start under their note
+STEM_SHORT_TOP_S = 1.2           # a stem starting further below the bottom line is a short (half-note) stem
+STEM_BARLINE_PAD_S = 0.1         # barline columns +- this are not stems
+STEM_EVENT_DX_S = 0.35           # an event joins a stem within this distance in x (ADR 0004 §1)
+MARK_EVENT_CLEAR_S = 0.5         # an unexplained mark this close to a slash/tie/rest event is that event
+MARK_SLASH_REACH_S = 1.0         # ... up to this right of a slash's stem (glyph centre +0.57-0.66 s)
+MARK_MERGE_S = 0.3               # unexplained mark pieces closer than this are one mark (line removal cuts them)
+HOLLOW_H_S = (0.6, 1.4)          # hollow slash head (ADR 0004 §4): its counter this tall ...
+HOLLOW_W_S = (0.4, 2.0)          # ... this wide ...
+HOLLOW_OFF_LINE_S = 0.25         # ... centred at least this far from every string line ...
+HOLLOW_HOLE_S = 0.1              # ... at least this many s^2 ...
+HOLLOW_SLANT = 0.25              # ... its left end lower than its right by this x its height
+HOLLOW_ROW_W_S = (0.15, 0.6)     # ... and its rows this wide (mishiranu p39: 0.37 s)
+HOLLOW_LINE_S = 0.08             # ... string-line rows within this of a line are blanked to tell its sides' outline
+LINE_REMOVE_S = 0.8              # horizontal runs this long are staff lines/beams (removed before reading heads/rests)
+BEAM_REACH_S = 1.2               # beams/flags are counted within this of the stem tip
+BEAM_STRIP_S = 0.35              # ... in a strip this wide on each side of the stem
+BEAM_FILL = 0.6                  # ... a beam row fills this fraction of the strip
+BEAM_MIN_S = 0.08                # ... and a beam is at least this thick
+DOT_DX_S = (0.1, 0.6)            # dot: x range right of the stem (lower end: 2 px past the stem edge)
+DOT_ABOVE_S = 1.0                # ... from this above the tip row
+DOT_BELOW_S = 0.2                # ... to this below it
+DOT_SIZE_S = (0.08, 0.3)         # ... blob size range (note dots 0.11-0.21 s: summer 0.14 x 0.11, dream)
+REST_DOT_DX_S = (0.1, 1.0)       # rest dot: left edge this far right of the rest's box (summer p54: 0.65 s) ...
+REST_DOT_DY_S = 0.5              # ... its centre within this of the rest's centre height (0.23 s above)
+REST_DOT_SIZE_S = (0.08, 0.45)   # ... and of this size (summer p54: oval 0.37 x 0.26 s)
+HEAD_ABOVE_S = 0.5               # heads are searched up to this above the top line
+HEAD_MIN_PX = 2                  # a row of the head column holds at least this many ink px (noise floor, px)
+HEAD_GAP_S = 0.6                 # under-note style: no mark within this above the stem top = no head (stem-only tie)
+HEAD_ON_LINE_S = 0.2             # a slash middle or X centre within this of a string line is a fret (§4.3 guard)
+SLASH_LEN_S = 0.8                # slash: straight stroke this long from the stem top (mishiranu 1.1 s, dream 1.0 s)
+SLASH_START_S = 0.15             # ... starting within this of the stem top
+HEAD_SLASH_ANGLE = (30.0, 60.0)  # ... at this angle from horizontal (measured 30-55: dream, mishiranu; §4.3: 30-70,
+                                 # but a digit stack edge holds a 70 deg ray, summer t=21 s)
+SLASH_FILL = 0.85                # ... inked over this fraction of its length
+X_ABOVE_S = 0.4                  # muted X: centre up to this above the stem top (dream: <= 0.35 s) ...
+X_BELOW_S = 0.5                  # ... or this below it (an X drawn over the stem's end)
+X_DX_S = 0.5                     # ... within this of the stem in x (X centres are not on the stem, dream t=113 s)
+X_ARM_S = 0.2                    # ... four diagonal arms this long
+X_FILL = 0.7                     # ... each inked over this fraction
+DIGIT_HEIGHT_S = (0.6, 1.05)     # ... and not inside a digit (this tall, centred on a line; §4.3 pre-filter)
+REST_BAND_S = 0.5                # rests are searched in the staff +- this
+REST_CLEF_ZONE_S = 2.5           # ... right of the staff start + this (TAB clef letters, survey §10.0: 1.2-1.3 s tall)
+REST_STEM_GAP_S = 0.15           # ... and this far from stems
+REST_STEM_TOP_S = 0.2            # ... and from stem top ends
+REST_CROSS_S = 0.1               # a line pixel with ink this far above and below belongs to a crossing mark
+REST_BLOCK_FILL = 0.8            # whole/half rest: a solid bar ...
+REST_BLOCK_W_S = (0.5, 1.3)      # ... this wide
+REST_BLOCK_H_S = (0.2, 0.6)      # ... and this tall
+REST_ON_LINE_S = 0.15            # ... hanging from (whole) or sitting on (half) a line within this
+REST_H_S = (1.0, 2.6)            # flag/zigzag rests: this tall (8th 1.16-1.19 s, quarter 1.79 s, 16th 1.83 s)
+REST_W_S = (0.45, 1.1)           # ... this wide
+REST_FILL = (0.3, 0.65)          # ... this bounding-box fill (tie arcs and slashes are <= 0.25)
+REST_STROKE_S = 0.24             # ... with a stroke at least this thick (rests 0.28-0.4 s, digit fragments ~0.16 s)
+REST_CENTRE_S = (1.0, 4.0)       # ... centred this far below the top line (seen: 1.64-2.47 s)
+REST_WIDEN = 1.3                 # ... bottom quarter this much wider than the top one = quarter rest
+REST_TAPER = 0.6                 # ... bottom quarter narrower than this x the top = flagged rest (8th/16th)
+REST_16_H_S = 1.5                # ... flagged rests this tall or more are 16ths
+DIGIT_OPEN_S = 0.09              # digits are found after an opening this wide (thin tie arcs fall off)
+
+# --- Text and annotations (ADR 0005): chord names, stroke marks, time signatures, capo/tempo/tuning
+CHORD_TOP_K = 3                 # labels tried per character in grammar-constrained decoding (ADR 0005 §3)
+TEXT_STAFF_MARGIN_S = 0.6       # text candidates lie outside each staff +- this (TAB s; 5-line staff: its own spacing)
+RHYTHM_BAND_S = 2.5             # ... and outside the rhythm band (stems and beams) this far below the bottom TAB line
+TEXT_MIN_S = 0.15               # components smaller than this in both directions are specks, not characters
+TEXT_X_OVERLAP = 0.5            # stacked components overlapping this much in x are one character ('i', 'j') ...
+TEXT_DOT_GAP_S = 0.3            # ... when at most this far apart vertically
+TEXT_Y_OVERLAP = 0.5            # boxes overlapping this much of the shorter one in y are on one text line
+TEXT_WORD_GAP = 0.4             # a gap of this x the line's median character height separates words
+CHORD_BAND_S = 6.0              # chord names lie within this above the top TAB line (§4.5)
+CHAR_H_S = (0.5, 1.8)           # chord-name characters: component height range (dream's clipped bold italic: 1.1-1.3 s)
+STROKE_H_S = (0.6, 1.6)         # pick-stroke marks: component height (ADR 0005 §6) ...
+STROKE_ABOVE_S = 3.0            # ... within this above the top TAB line (mishiranu 0.96-2.4 s) ...
+STROKE_BELOW_S = (2.5, 6.0)     # ... or this far below the bottom line, beyond the stem tips (summer 4.0-5.0 s)
+CHAR_W_RATIO = 0.65             # chord-character width as a share of the line height when no narrow character gives it
+CHAR_SPLIT_W = 1.3              # ... a component wider than this x that is also tried as touching characters
+CHORD_JOIN_GAP = 1.0            # a non-root word within this x the character height after a chord continues it
+CHORD_MAX_CHARS = 8             # a chord name has at most this many characters ('G#dim7', 'Gsus4/B'); longer words are text
+SPLIT_MARGIN = 0.2              # a touching pair is cut between this and 1 - this of its width
+STROKE_X_S = 0.6                # ... within this of an event x, attached to the nearest event
+SHORT_PAGE_RATIO = 0.6          # a page shown < this x its bars' time: the video may jump (WARNING)
+WIDE_BAR_TOL = 0.25             # a wide bar's page lasting its beats' time within this ratio: silent
+SPACING_NOTICE_SHARE = 0.8      # this share of a video's bars in spacing mode: one notice, not a WARNING per bar
+CHORD_LEAD_S = 0.5              # a chord name belongs to the first event at or after its left edge, or up to this
+                                # (s) left of it (a name starting a little right of its note's centre)
+STROKE_WARN = 0.6               # an uncertain stroke mark is WARNed when its best score reaches this
+TIME_SIG_WINDOW_S = 4.0         # time signatures lie in the first this of a bar (after the TAB clef) ...
+TIME_SIG_H_S = (0.9, 2.2)       # ... as two stacked digits this tall (in their own staff's spacing)
+LINE_RUN_S = 1.5                # horizontal runs longer than this on a line row are the staff line
+TIME_SIG_MIN_ASPECT = 0.35      # ... each at least this x as wide as tall (stems and barline pieces are thinner)
+TIME_SIG_CUT = 0.2              # two touching time-signature digits are cut within this x the height of the middle
+META_NUMBER_REACH = 8           # capo/tempo: the number is within this many characters after its keyword
+TEXT_LINE_H = (4.0, 2.0)        # ... no more than [1] x the line's median height, and the line no more than [0] x the box's
+TEXT_UNJOIN_S = 2.0             # text components taller than this are opened by TEXT_OPEN_S (thin video lines)
+TEXT_OPEN_S = 0.11              # ... which removes strokes thinner than this; character strokes survive
+ITALIC_SHEAR = 0.2              # touching italic characters are also cut after this deskew (dream: bold italic)
+TOP_CACHE_MAX = 20000           # cached crop readings (cleared when full)
+SPLIT_CUTS = 6                  # ... trying the cuts at this many least-ink local column minima per level
+TECHNIQUE_REACH_S = 1.5         # a rejected word this close above the top line is a technique mark (H, P), not text
+NOTATION_REACH = 4.0            # a 5-line staff's ledger lines and stems reach this many of its spacings above it
+BAR_NO_BAND_S = 3.0             # printed bar numbers lie within this above the top line of the system's top staff
+BAR_NO_H_S = (0.25, 1.6)        # ... their digits this tall (in that staff's spacing) ...
+BAR_NO_X_S = 1.5                # ... starting within this of a bar's left edge
+TEXT_DOT_MAX_S = 0.35           # ... the dot (or '=' bar) is at most this tall
+TIME_SIG_WARN = 0.7             # an uncertain time signature is WARNed when every digit scores at least this
+META_TEXT_PAGES = 3             # capo/tempo/tuning text is read on the screens and this many first TAB pages
+META_STABLE_RATIO = 0.85        # stable overlay ink: brightness >= this x its 99.5th percentile
+META_RUN_PAGES = 10             # the static overlay is taken over this many first TAB pages ...
+META_RUN_FRAMES = 8             # ... from this many frames spread over them
+TIME_SIG_DIGIT_MIN = 1.15       # ... each time-signature digit at least this tall (frets: <= DIGIT_H_S[1]) ...
+TIME_SIG_STACK_MIN = 2.4        # ... the stack at least this tall ...
+TIME_SIG_CENTRE_TOL = 0.6       # ... and centred on the staff within this (all in the staff's spacing)
+TUNING_LINE_MIN = 4             # a chord line of at least this many bare root letters is a tuning line
+TUNING_GAP = 3.0                # ... whose words are closer than this x the line height
+BRACKET_W = 1.5                 # a stroke this x the word height beyond a number above it is a bracket
+BAR_NO_STYLE_TOL = 0.5          # bar numbers of a video share one offset / height within this (spacings)
+BAR_NO_STYLE_MIN = 3            # ... and a video prints bar numbers only with at least this many such
+CLIP_MIN = 3                    # this many marks cut at one height by the frame top: a clipped chord line
+STROKE_STYLE_MIN = 10           # a video draws stroke marks with at least this many confident ones ...
+STROKE_STYLE_TOL = 0.5          # ... at one side and offset (+- this, s) ...
+STROKE_STYLE_PAGES = 2          # ... on at least this many pages
+MASK_CACHE = 4                  # text masks kept (the images of the last pages read)
+CHORD_CACHE = 512               # chord passes kept (small; per page image and system, WP7 7.5)
+CLIP_BASELINE_S = 0.15          # marks cut by the frame top whose bottoms agree within this form one clipped line
+DOT_MAX_ASPECT = 1.5            # a period is compact: at most this long for its width ...
+DOT_MIN_FILL = 0.6              # ... and filling at least this of its box
+
+# --- Rhythm resolution (WP5b, rhythm.py; ADR 0004 §2/§3, architecture §4.4): in 16ths, beats or ratios
+METER_MIN_BARS = 5               # meter vote: at least this many fully marked bars ...
+METER_AGREE = 0.6                # ... of which this share sums to the same meter
+SPACING_TOL = 0.15               # a bar's px per 16th within this of the video's unit u matches it
+SPACING_LINEAR = 0.75            # u is used only if this share of the summing bars matches it (linear spacing)
+MAX_EDITS = 2                    # ADR 0004 §3c: at most this many single-step edits per bar
+MAX_UNMARKED = 3                 # ADR 0004 §3b: at most this many unmarked events are solved for, else spacing mode
+GRID_MIN_SHARE = 0.05           # spacing mode: the column grid is the smallest gap shared by this share of all gaps
+GROUP_MATCH = 0.8                # 12/8 vs 6/4: a note pattern repeats when this share of its columns recur
+LONG_GAP = 1.25                  # ... a gap this many times the bar's usual one accents the column after it
+
