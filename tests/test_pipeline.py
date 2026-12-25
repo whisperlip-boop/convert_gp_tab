@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from gp8tab import glyphs, pipeline, staff
 from gp8tab.recognize import RawBar, RawChord, RawEvent, RawNote, RhythmMark
 
@@ -629,3 +631,77 @@ def test_times_round_to_the_minute() -> None:
     from gp8tab import recognize
     assert recognize.where(18, 179.96, 10) == "page 19 @ 03:00.0, x=10"
     assert pipeline._clock(179.96) == "03:00.0" and pipeline._clock(59.94) == "00:59.9"
+
+
+# --- P2-4 lead ruling on F-P24a: a meter change without a printed time signature is not taken from one bar -------
+def _marked_bars(quarters: list[int], read: bool = True) -> tuple[SimpleNamespace, list[RawBar], pipeline._Text]:
+    """One page, 4/4 read at bar 1 (`read`; else no time signature: the meter is voted), bar k holding quarters[k]
+    marked quarter notes."""
+    xs = [(600 * k, 600 * (k + 1)) for k in range(len(quarters))]
+    page = _page(0, xs)
+    raws = []
+    for k, (n, (a, b)) in enumerate(zip(quarters, xs)):
+        events = [RawEvent(a + 20 + 100 * j, "notes", [RawNote(1, 3, False, False, SURE)], mark=RhythmMark(4))
+                  for j in range(n)]
+        raws.append(RawBar(0, 0, k, a, b, events, [], []))
+    text = pipeline._Text()
+    if read:
+        text.meters[(0, 0, 0)] = (4, 4)
+    return page, raws, text
+
+
+def test_one_irregular_marked_bar_keeps_the_held_meter(caplog) -> None:
+    """A single marked bar summing to 5/4 inside 4/4 is written as 5/4 with its one [rhythm] WARNING; the held 4/4 stays
+    (later 4/4 bars are not padded) and no 'meter change without a time signature?' is claimed."""
+    page, raws, text = _marked_bars([4, 5, 4, 4])
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        bars = pipeline._resolve_rhythm([(page, raws)], 1.0, text)
+    assert [b.time_sig for b in bars] == [(4, 4), (5, 4), (4, 4), (4, 4)]
+    assert all(len(b.beats) == 4 for b in (bars[2], bars[3]))
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len([m for m in messages if "Bar 2 " in m]) == 1
+    assert not any("without a time signature" in m for m in messages), messages
+
+
+@pytest.mark.parametrize("read, quarters, want, change", [
+    (True, [4, 3, 3, 3, 3], [(4, 4)] * 5, None),                       # short under a read 4/4: rests, never a change
+    (False, [4, 4, 4, 4, 3, 3, 3], [(4, 4)] * 4 + [(3, 4)] * 3, 5),    # short, voted 4/4: the run changes it
+    (True, [4, 5, 5, 5, 5], [(4, 4)] + [(5, 4)] * 4, 2),               # excess under a read 4/4: the run changes it
+    (False, [4, 4, 4, 4, 5, 5, 5], [(4, 4)] * 4 + [(5, 4)] * 3, 5)])   # excess, voted 4/4: the run changes it
+def test_meter_change_by_a_run_of_bars(caplog, read: bool, quarters: list[int], want: list, change: int | None) -> None:
+    """Lead (cr-p2 ruling check): 3 consecutive marked bars summing to the same other plain meter change the held meter
+    from the first of them (one 'meter change without a time signature?' WARNING) - except a run of SHORT bars under a
+    READ time signature: those keep it, each with its shortfall rest (an unread rest is likelier than an unprinted
+    change)."""
+    page, raws, text = _marked_bars(quarters, read)
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        bars = pipeline._resolve_rhythm([(page, raws)], 1.0, text)
+    assert [b.time_sig for b in bars] == want
+    changes = [r.getMessage() for r in caplog.records if "without a time signature" in r.getMessage()]
+    if change is None:
+        assert not changes and all(len(b.beats) == 4 for b in bars), changes
+    else:
+        assert len(changes) == 1 and f"Bar {change} " in changes[0], changes
+
+
+def test_return_to_the_held_meter_after_an_irregular_bar(caplog) -> None:
+    """4/4, one 5/4 bar (an excess), 4/4 again: the third bar is a plain 4/4 bar (no rest inserted, no WARNING)."""
+    page, raws, text = _marked_bars([4, 5, 4])
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        bars = pipeline._resolve_rhythm([(page, raws)], 1.0, text)
+    assert [b.time_sig for b in bars] == [(4, 4), (5, 4), (4, 4)]
+    assert not any("Bar 3 " in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+
+def test_short_marked_bar_keeps_the_read_meter_with_a_rest(caplog) -> None:
+    """Lead ruling on cr-p2 R2-1: a marked bar summing SHORT of a read 4/4 (three confident quarters, the quarter rest
+    missed) stays 4/4 with the rest inserted at the best gap and its WARNING - a missed rest is likelier than a
+    shorter bar."""
+    page, raws, text = _marked_bars([4, 3, 4])
+    for k, x in enumerate((50, 150, 350)):
+        raws[1].events[k].x = 600 + x
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        bars = pipeline._resolve_rhythm([(page, raws)], 1.0, text)
+    assert [b.time_sig for b in bars] == [(4, 4), (4, 4), (4, 4)]
+    assert len(bars[1].beats) == 4 and not bars[1].beats[2].notes                 # the rest in the gap at 250
+    assert any("Bar 2 " in r.getMessage() and "rest inserted" in r.getMessage() for r in caplog.records)

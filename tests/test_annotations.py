@@ -746,3 +746,99 @@ def test_annotation_warnings_of_a_late_frame_that_differs_are_not_repeated(monke
         pipeline._annotate(scan, [(page, [], per)], 1.0, text)
     assert 0 in text.late
     assert len([r for r in caplog.records if "unreadable mark" in r.getMessage()]) == 1
+
+
+# --- P2-4: marlboro's printed tempo (docs/p2-marlboro-text.md) ------------------------------------------------------
+MARLBORO = ROOT / "sample_data" / "tuki. - マルボロ.mp4"
+
+
+@pytest.mark.skipif(not MARLBORO.exists(), reason="marlboro video not found")
+def test_touching_tempo_digits_are_split() -> None:
+    """marlboro's '♩ = 80': the '8' and '0' touch and form one component (read '.' / 'm'). After a tempo keyword only a
+    number can follow, so the component is split into digits judged among the digits only: tempo 80 from one frame of
+    the first view (working scale)."""
+    from gp8tab import video
+    cap = cv2.VideoCapture(str(MARLBORO))
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 300)
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    assert ok
+    frame = video._work(frame, 1.875)
+    systems = staff.find_systems(frame, "light")
+    meta = annotations.read_meta([frame], SimpleNamespace(polarity="light", s=systems[0].s), [systems])
+    assert meta.tempo == 80
+
+
+
+@pytest.mark.skipif(not MARLBORO.exists(), reason="marlboro video not found")
+def test_marlboro_pick_strokes_are_marks() -> None:
+    """F-P24b: marlboro's pick strokes (open box = down, V = up) sit 2.6 s above the TAB, their tops 3.04 s up: the
+    window holds marks by their centre (STROKE_ABOVE_S), so the strum view at frame 8980 gives its confident marks."""
+    from gp8tab import video
+    cap = cv2.VideoCapture(str(MARLBORO))
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 8980)
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    assert ok
+    frame = video._work(frame, 1.875)
+    sy = staff.find_systems(frame, "light")[0]
+    page = SimpleNamespace(index=15, t0=0.0, image=frame, systems=[sy], late_image=None)
+    marks = [m for m in annotations.stroke_marks(page, sy, "light", scale=1.875) if m.confident]
+    annotations.clear_caches()
+    assert len(marks) >= 15 and all(m.above and 2.3 <= m.dy <= 2.9 for m in marks), [(m.stroke, m.dy) for m in marks]
+    assert {m.stroke for m in marks} == {"down", "up"}
+
+
+def test_split_tempo_outside_the_range_is_warned(monkeypatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Lead minor (c): a number split from touching digits after a tempo keyword but outside 30-300 is not applied and
+    keeps the "without a confident number" WARNING (never silent)."""
+    chars = [[("♩", 0.95), ("d", 0.3)], [(" ", 1.0)], [("m", 0.7), ("8", 0.6)]]
+    crops = [np.ones((20, 8), np.uint8), None, np.ones((20, 30), np.uint8)]
+    monkeypatch.setattr(annotations, "_text_lines", lambda *a, **k: [(chars, crops, 10.0)])
+    monkeypatch.setattr(annotations, "_split_number", lambda *a, **k: 999)
+    with caplog.at_level(logging.WARNING, logger="gp8tab.annotations"):
+        meta = annotations.read_meta([np.zeros((10, 10, 3), np.uint8)], SimpleNamespace(polarity="light", s=20.0))
+    assert meta.tempo is None
+    assert any("without a confident number" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.skipif(not MARLBORO.exists(), reason="marlboro video not found")
+def test_isolated_stroke_mark_read_as_a_letter_is_kept(monkeypatch) -> None:
+    """F-P24g (marlboro bar 62): the open box over the slash at x 1416 (view 20) scores closer to the letter 'M' than
+    to a stroke on some frames. A mark standing alone on its line (no word around it) is not text: it stays a pick-
+    stroke mark. Forced here: 'M' scores higher for every candidate, as on that frame."""
+    from gp8tab import video
+    cap = cv2.VideoCapture(str(MARLBORO))
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 11250)
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    assert ok
+    frame = video._work(frame, 1.875)
+    sy = staff.find_systems(frame, "light")[0]
+    real = annotations.top_labels
+
+    def letter_wins(crop, group):
+        labels, sure = real(crop, group)
+        return ([("M", 0.99)] + labels[1:], True) if group in ("chord", "meta") else (labels, sure)
+
+    monkeypatch.setattr(annotations, "top_labels", letter_wins)
+    page = SimpleNamespace(index=19, t0=0.0, image=frame, systems=[sy], late_image=None)
+    marks = [m for m in annotations.stroke_marks(page, sy, "light", scale=1.875) if m.confident]
+    annotations.clear_caches()
+    assert any(abs(m.x - 1414) < 8 and m.stroke == "down" for m in marks), [(round(m.x), m.stroke) for m in marks]
+
+
+def test_lone_letter_marks_never_make_a_stroke_style() -> None:
+    """cr-p2 minor (ef6c906): a mark that reads closer to a letter but stands alone on its line (an unread one-letter
+    chord name, a 'V') is a 'lone' candidate: it may attach to an event only in a video whose stroke style is already
+    established from confident marks that are not lone - lone marks alone never establish one."""
+    lone = [annotations.StrokeMark(100.0 * k, "down", True, 0.95, ("up", 0.3), True, 2.6, lone=True) for k in range(20)]
+    assert annotations.stroke_style([lone[:10], lone[10:]]) is None
+    plain = [annotations.StrokeMark(100.0 * k, "down", True, 0.95, ("up", 0.3), True, 2.6) for k in range(20)]
+    assert annotations.stroke_style([plain[:10] + lone[:3], plain[10:]]) is not None

@@ -79,6 +79,20 @@ def test_partial_lines_between_staff_lines_do_not_break_grouping() -> None:
     assert len(systems) == 1 and abs(systems[0].s - 25.0) <= 0.5
 
 
+def test_strum_slashes_beside_a_line_do_not_move_it() -> None:
+    """marlboro's strum section (t = 41-69 s): dense slanted slashes rising from string 4 over half the width are
+    bridged by the line closing into long candidate rows that chain onto line 4 and pulled its y 2.7 px up, so the six
+    lines were no longer equally spaced and 12 of 24 views had no system. The line is its strongest rows."""
+    s, y0 = 32.0, 100.0                                     # marlboro working size: 3602 px wide, s 31.9
+    img = _page(w=3600, h=400, s=s, y0=y0, bars=(100, 1800, 3500))
+    y3, y4 = int(round(y0 + 2 * s)), int(round(y0 + 3 * s))
+    for x in range(1850, 3400, 90):
+        cv2.line(img, (x, y4), (x + 60, y3 + 6), (230,) * 3, 5)
+    systems = staff.find_systems(img, "light")
+    assert len(systems) == 1 and abs(systems[0].s - s) <= 0.5
+    assert max(abs(y - round(y0 + k * s)) for k, y in enumerate(systems[0].string_y)) <= 0.5, systems[0].string_y
+
+
 def test_narrow_segment_is_not_a_bar() -> None:
     """Clef-only segment narrower than 0.4 x the median bar width (dream)."""
     sy = staff.find_systems(_page(bars=(100, 180, 560, 940, 1100)), "light")[0]

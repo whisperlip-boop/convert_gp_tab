@@ -119,15 +119,28 @@ def _lines(gray: np.ndarray) -> tuple[list[_Line], np.ndarray, np.ndarray]:
         a, b = max(runs, key=lambda r: r[1] - r[0])
         if b - a + 1 >= min_run:
             rows.append((int(y), float(tophat[y, a:b + 1].sum()), a, b))
+    merged = _merge_rows(rows, merge)
+    tall = ink.odd(layout.LINE_TOPHAT_W * w)
+    for m in [m for m in merged if m[-1][0] - m[0][0] + 1 > tall]:
+        # taller than any line the top-hat passes: line rows chained to rows of bridged marks beside them (marlboro
+        # strum slashes, 2.7 px pull); the lines are the rows of at least LINE_CORE_RATIO of the strongest one
+        peak = max(r[1] for r in m)
+        merged[merged.index(m):merged.index(m) + 1] = _merge_rows([r for r in m if r[1] >= layout.LINE_CORE_RATIO
+                                                                   * peak], merge)
+    lines = [_Line(float(np.average([r[0] for r in m], weights=[r[1] for r in m])),
+                   min(r[2] for r in m), max(r[3] for r in m), m[0][0], m[-1][0]) for m in merged]
+    return lines, on.astype(bool), weak.astype(bool)
+
+
+def _merge_rows(rows: list[tuple[int, float, int, int]], merge: int) -> list[list[tuple[int, float, int, int]]]:
+    """Candidate rows (y, weight, run x0, x1) in runs whose consecutive rows are at most `merge` apart."""
     merged: list[list[tuple[int, float, int, int]]] = []
     for r in rows:
         if merged and r[0] - merged[-1][-1][0] <= merge:
             merged[-1].append(r)
         else:
             merged.append([r])
-    lines = [_Line(float(np.average([r[0] for r in m], weights=[r[1] for r in m])),
-                   min(r[2] for r in m), max(r[3] for r in m), m[0][0], m[-1][0]) for m in merged]
-    return lines, on.astype(bool), weak.astype(bool)
+    return merged
 
 
 def _groups(lines: list[_Line], weak: np.ndarray) -> list[list[_Line]]:

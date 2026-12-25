@@ -3,6 +3,7 @@
 The generic reader (`read_system`, `consensus`, `finalize`) works on any layout; rests, strum slashes and stem-only
 ties are added by stems.mark_bars (WP5a), chord names and pick strokes by annotations (WP6, wired in WP7).
 """
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from functools import partial
@@ -106,6 +107,8 @@ class RawBar:
     span: int | None = None     # printed bars it was resolved as (rhythm.to_bars); None = not resolved yet
     staff_missing: list[float] = field(default_factory=list)   # x of note columns the standard staff did not give
     held_voice: bool = False    # a longer note of another voice is held under a column (written up to the next onset)
+    edge: bool = False          # a bound is the end of the staff lines, not a barline: in a tape view a partial bar,
+                                # never emitted (ADR 0007 §3); in a page-turn video a bar without an edge barline
 
 
 @dataclass
@@ -125,6 +128,8 @@ class SystemRead:
     ring_holes: np.ndarray | None = None  # label image (band coords) of closed rings' filled outlines (rule 12b), 0 = none
     arcs: int = 0               # tie/slur arcs not converted (ConversionResult.technique_marks, WP7)
     dropped: int = 0            # fret marks below the hard floor, not written (ConversionResult.dropped_marks, D1)
+    tape: bool = False          # a view of a tape video (ADR 0007): edge segments are partial bars, not restored
+    width: int = 0              # page width (px): in tape mode only a staff end at the frame edge is a cut
 
     def at(self, x: float, line: int | None = None) -> str:
         """Location text of x (and string line) on this system's page."""
@@ -137,11 +142,24 @@ def clock(t: float) -> str:
     return f"{int(m):02d}:{sec:04.1f}"
 
 
+PLACE = ["page"]                # what a location calls a page: "view" while a tape video is converted (cr-p2 d)
+
+
+@contextlib.contextmanager
+def places(word: str):
+    """Locations call pages `word` inside the block (tape mode: "view N @ mm:ss")."""
+    PLACE.append(word)
+    try:
+        yield
+    finally:
+        PLACE.pop()
+
+
 def where(page: int, t: float, x: float, line: int | None = None, scale: float = 1.0, system: int = 0) -> str:
-    """Location text for warnings: page, time in the video, system (when not the page's first; 'Notes to check' needs
-    it to find the bar, cr-wp7 M3), string, x (marked as working pixels when the frames were downscaled by
-    `scale` != 1, ADR 0006)."""
-    text = f"page {page + 1} @ {clock(t)}"
+    """Location text for warnings: page (a view in tape mode), time in the video, system (when not the page's first;
+    'Notes to check' needs it to find the bar, cr-wp7 M3), string, x (marked as working pixels when the frames were
+    downscaled by `scale` != 1, ADR 0006)."""
+    text = f"{PLACE[-1]} {page + 1} @ {clock(t)}"
     if system:
         text += f", system {system + 1}"
     if line is not None:
@@ -163,6 +181,35 @@ def _structure(region: np.ndarray, s: float) -> tuple[np.ndarray, np.ndarray]:
     vertical = cv2.morphologyEx(region, cv2.MORPH_OPEN, np.ones((int(np.ceil(layout.STEM_OPEN_S * s)), 1), np.uint8))
     horizontal = cv2.morphologyEx(region, cv2.MORPH_OPEN, np.ones((1, int(np.ceil(layout.LINE_OPEN_S * s))), np.uint8))
     return region & (1 - vertical) & (1 - horizontal), vertical
+
+
+def _stroke_slivers(region: np.ndarray, glyph: np.ndarray, vertical: np.ndarray, lines: list[float]) -> None:
+    """Give back to the glyph mask the vertical runs at most SLIVER_MAX_W px wide that are slivers of a thicker curved
+    stroke, not stems: ink beside them (left or right) on >= SLIVER_SIDE of their rows, on the left only and on the
+    right only on >= SLIVER_ALTERNATE of them each (a scalloped chain), ink 2 px out on >= SLIVER_THICK (a stroke
+    thicker than the run), crossing >= 2 string lines (marlboro bars 13, 25, 73: stacked tie parentheses joined into a
+    wavy chain, the stem opening took 1-2 columns out of it and split each parenthesis). In place."""
+    n, lab, st, _ = cv2.connectedComponentsWithStats(vertical, connectivity=8)
+    width = region.shape[1]
+
+    def column(c: int, rows: slice, h: int) -> np.ndarray:
+        return region[rows, c] > 0 if 0 <= c < width else np.zeros(h, bool)
+
+    for i in range(1, n):
+        x, y, w, h, _ = st[i]
+        if w > layout.SLIVER_MAX_W or sum(y <= ly <= y + h - 1 for ly in lines) < 2:
+            continue
+        rows = slice(y, y + h)
+        lw, rw = column(x - 1, rows, h), column(x + w, rows, h)
+        far = max(float(np.mean(column(x - 2, rows, h))), float(np.mean(column(x + w + 1, rows, h))))
+        # a parenthesis chain bows to both sides of the run in turn (scalloped, cr-p2 R2-2: ink left only on some
+        # rows and right only on others) and is a stroke thicker than the run; a stem with an anti-aliased partner
+        # column is one-sided and thin
+        if (np.mean(lw | rw) >= layout.SLIVER_SIDE and np.mean(lw & ~rw) >= layout.SLIVER_ALTERNATE
+                and np.mean(rw & ~lw) >= layout.SLIVER_ALTERNATE and far >= layout.SLIVER_THICK):
+            piece = lab[rows, x:x + w] == i
+            vertical[rows, x:x + w][piece] = 0
+            glyph[rows, x:x + w][piece] = region[rows, x:x + w][piece]
 
 
 def _glyph_boxes(glyph: np.ndarray, s: float, extra: int = 0) -> list[tuple[int, int, int, int]]:
@@ -504,6 +551,7 @@ def read_system(mask: np.ndarray, system: staff.System, page: int = 0, index: in
     region, top, left = _band(mask, system)
     glyph, vertical = _structure(region, s)
     lines = [y - top for y in system.string_y]
+    _stroke_slivers(region, glyph, vertical, lines)
     holes, ring, glued = _column_rings(glyph, vertical, lines, s,      # rule 12b, before the string bands
                                 [(a - left, b - left) for a, b in system.barlines])
     if ring is not None:
@@ -751,7 +799,8 @@ def read_system(mask: np.ndarray, system: staff.System, page: int = 0, index: in
         if g.match.label not in PAREN_LABELS:   # a ring side read as '(' / ')' stays ring ink (cr-frets R2)
             ring_ink[g.y - top:g.y - top + g.h, g.x - left:g.x - left + g.w] = False
     return SystemRead(page, index, system, t, found, marks, [x for x, _ in stem_tops],
-                      work_scale=work_scale, ring_ink=ring_ink, band=(top, left), ring_holes=holes, arcs=arcs)
+                      work_scale=work_scale, ring_ink=ring_ink, band=(top, left), ring_holes=holes, arcs=arcs,
+                      width=mask.shape[1])
 
 
 def _vertical_boxes(vertical: np.ndarray, system: staff.System, left: int, top: int) -> list[tuple[int, int, int, int]]:
@@ -1363,20 +1412,31 @@ def warn_marks(read: SystemRead, bars: list[RawBar]) -> None:
 
 
 def _bars(read: SystemRead, events: list[RawEvent]) -> list[RawBar]:
-    """Events into the system's bars; a dropped narrow segment holding notes or rests is restored as a bar (WARNING)."""
+    """Events into the system's bars; a dropped narrow segment holding notes or rests is restored as a bar (WARNING).
+    Segments bounded by the end of the staff lines are `edge` bars; in a tape view (read.tape) a narrow one is kept as
+    an edge bar without restoring or warning: it is part of a bar that another view shows whole (ADR 0007 §3)."""
     sy = read.system
     segments = [(a, b, False) for a, b in sy.bars]
     bounds = sorted(sy.barlines)
     near = layout.BARLINE_GROUP_S * sy.s          # the staff ends count as bounds as in staff._bars (no edge barline)
+    ends = set()
     if not bounds or bounds[0][0] - sy.x0 > near:
         bounds.insert(0, (sy.x0, sy.x0))
+        if not read.tape or sy.x0 <= near:
+            ends.add(sy.x0)
     if sy.x1 - bounds[-1][1] > near:
         bounds.append((sy.x1, sy.x1))
+        if not read.tape or not read.width or sy.x1 >= read.width - 1 - near:
+            ends.add(sy.x1)             # tape: a staff end inside the frame is the tape's real end (cr-p2 M2)
     for (_, a), (b, _) in zip(bounds, bounds[1:]):
         if (a, b) in sy.bars:
             continue
         inside = [e for e in events if a <= e.x < b and e.kind in ("notes", "rest")]
-        if inside:
+        if read.tape and ends & {a, b}:
+            log.debug("%s: edge segment of a tape view (%d note/rest events): a partial bar", read.at((a + b) / 2),
+                      len(inside))
+            segments.append((a, b, False))
+        elif inside:
             log.warning("%s: [page] narrow segment holds %d note/rest events; restored as a bar",
                         read.at((a + b) / 2), len(inside))
             segments.append((a, b, True))
@@ -1388,5 +1448,5 @@ def _bars(read: SystemRead, events: list[RawEvent]) -> list[RawBar]:
     for slot, (a, b, restored) in enumerate(segments):
         marks = [x for x, *_ in read.marks if a <= x < b]
         out.append(RawBar(read.page, read.index, slot, a, b, [e for e in events if a <= e.x < b], [], marks,
-                          restored))
+                          restored, edge=bool(ends & {a, b})))
     return out

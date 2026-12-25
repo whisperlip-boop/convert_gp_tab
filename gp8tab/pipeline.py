@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import annotations, glyphs, gpwriter, layout, recognize, rhythm, staff, stems, video
+from . import annotations, glyphs, gpwriter, layout, recognize, rhythm, staff, stems, tape, video
 from .model import Bar, Note, Score
 
 log = logging.getLogger(__name__)
@@ -43,7 +43,7 @@ class Options:
 @dataclass(frozen=True)
 class Setting:
     """A final value and where it came from: "user" | "video text" | "time signature" | "rhythm vote" |
-    "spacing estimate" | "page timing" | "default"."""
+    "spacing estimate" | "page timing" | "cursor estimate" (tape videos) | "default"."""
     value: float | int | tuple[int, int]
     source: str
 
@@ -237,34 +237,50 @@ def _assemble(title: str, scan: video.VideoScan, progress: Progress, options: Op
               raw_out: list | None = None, keep_pages: bool = False) -> tuple[Score, _Run]:
     t = time.perf_counter()
     text = _Text()
-    raw_pages = _recognize(scan, progress, text, release=not keep_pages)
-    check_ties(raw_pages, scan.profile.work_scale if scan.profile else 1.0)
+    scale = scan.profile.work_scale if scan.profile else 1.0
+    with recognize.places("view" if scan.tape else "page"):
+        return _assemble_in(title, scan, progress, options, raw_out, keep_pages, t, text, scale)
+
+
+def _assemble_in(title: str, scan: video.VideoScan, progress: Progress, options: Options, raw_out: list | None,
+                 keep_pages: bool, t: float, text: "_Text", scale: float) -> tuple[Score, "_Run"]:
+    """_assemble's body, with locations naming views in tape mode."""
+    if scan.tape:
+        raw_pages = _recognize_tape(scan, progress, text, release=not keep_pages)
+    else:
+        raw_pages = _recognize(scan, progress, text, release=not keep_pages)
+    check_ties(raw_pages, scale, tape=scan.tape)
     if raw_out is not None:
         raw_out.extend(raw_pages)
     log.info("Stage recognize: %.1f s", time.perf_counter() - t)
 
     progress(0.90, "Assembling score")
-    scale = scan.profile.work_scale if scan.profile else 1.0
     text.prelude = _rhythm_prelude(raw_pages, scale, text)
-    with _silenced(log), _silenced(rhythm.log):     # one play per page: its beats (the full pass reports)
-        _resolve_rhythm(raw_pages, scale, text, once=True)
     timing_notes: list[str] = []
-    page_bpm = _page_timing([page for page, _ in raw_pages], text.page_beats, timing_notes)
-    _settle_late([page for page, _ in raw_pages], text, scan.fps, scale)
+    page_bpm = None
+    if not scan.tape:                           # page timing and repeats mean nothing for overlapping views (ADR 0007 §6)
+        with _silenced(log), _silenced(rhythm.log):     # one play per page: its beats (the full pass reports)
+            _resolve_rhythm(raw_pages, scale, text, once=True)
+        page_bpm = _page_timing([page for page, _ in raw_pages], text.page_beats, timing_notes)
+    _settle_late(_distinct([page for page, _ in raw_pages]), text, scan.fps, scale)
     text.clipped_uncertain = _clipped_uncertain(raw_pages, text)
     bars = _resolve_rhythm(raw_pages, scale, text)
     text.notices += _held_voice_notices(raw_pages, text)
-    bpm = page_bpm or layout.DEFAULT_BPM
-    _check_wide_bars([page for page, _ in raw_pages], text.page_beats, bpm, text.wide, scale)
-    _check_page_times([page for page, _ in raw_pages], text.page_beats, bpm, text.page_bars, scale)
-    if text.bar_numbers:
-        _check_bar_numbers(raw_pages, text.bar_numbers, scale)
+    if not scan.tape:
+        bpm = page_bpm or layout.DEFAULT_BPM
+        _check_wide_bars([page for page, _ in raw_pages], text.page_beats, bpm, text.wide, scale)
+        _check_page_times([page for page, _ in raw_pages], text.page_beats, bpm, text.page_bars, scale)
+        if text.bar_numbers:
+            _check_bar_numbers(raw_pages, text.bar_numbers, scale)
     resolve_ties(bars)
     meter = Setting(bars[0].time_sig if bars else (4, 4), text.meter_source)
     meta = _read_meta(scan)
     if not keep_pages:
         _release(scan, "meta")
-    tempo, capo = _settings(options, meta, page_bpm)
+    cursor_bpm = None
+    if scan.tape and options.bpm is None and meta.tempo is None:
+        cursor_bpm = _cursor_bpm(scan, meter.value, text)
+    tempo, capo = _settings(options, meta, page_bpm, cursor_bpm)
     text.notices += _timing_notices(tempo, timing_notes)
     for what, user, read in (("Tempo", options.bpm, meta.tempo), ("Capo", options.capo, meta.capo)):
         if user is not None and read is not None and round(read) != round(user):
@@ -284,12 +300,15 @@ def _timing_notices(tempo: Setting, notes: list[str]) -> list[str]:
     return list(notes) if tempo.source == "page timing" else []
 
 
-def _settings(options: Options, meta: annotations.MetaText, page_bpm: int | None) -> tuple[Setting, Setting]:
-    """Tempo and capo by precedence user > video text > estimate (§4.0)."""
+def _settings(options: Options, meta: annotations.MetaText, page_bpm: int | None,
+              cursor_bpm: int | None = None) -> tuple[Setting, Setting]:
+    """Tempo and capo by precedence user > video text > estimate (§4.0; a tape video's estimate is the cursor's)."""
     if options.bpm is not None:
         tempo = Setting(round(options.bpm), "user")
     elif meta.tempo is not None:
         tempo = Setting(round(meta.tempo), "video text")
+    elif cursor_bpm is not None:
+        tempo = Setting(cursor_bpm, "cursor estimate")
     else:
         tempo = Setting(page_bpm, "page timing") if page_bpm else Setting(layout.DEFAULT_BPM, "default")
     if options.capo is not None:
@@ -400,6 +419,7 @@ class _Text:
         self.bar_of: dict[int, int] = {}        # id(RawBar) -> its first final bar number (first play)
         self.page_bars: dict[int, tuple[int, int]] = {}  # page index -> first and last final bar of its first play
         self.staff_raw: set[int] = set()        # id(RawBar) whose first-play bars were written from the staff (WP5c)
+        self.sig_boxes: dict[int, list[tuple[float, float]]] = {}     # page index -> x ranges of time signatures read
 
 
 def _resolve_rhythm(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], scale: float,
@@ -417,7 +437,7 @@ def _resolve_rhythm(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], 
     previous: dict[int, tuple[int, int]] = {}             # page index -> meter of its last spacing-estimated bar
     owners: list[int] = []
     with _held_back(rhythm.log) as records:
-        _rhythm_bars(raw_pages, text, bars, previous, meter, u, pads, grid, free, scale, once, owners)
+        _rhythm_bars(raw_pages, text, bars, previous, meter, u, pads, grid, free, scale, once, owners, records)
     if once:                                # the beats of one play per page (tempo and repeats, §4.5)
         text.page_beats = {}
         for index, bar in zip(owners, bars):
@@ -471,9 +491,12 @@ def _rhythm_prelude(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], 
 
 def _rhythm_bars(raw_pages, text: "_Text", bars: list[Bar], previous: dict, meter: tuple[int, int],
                  u: float | None, pads, grid: float | None, free: bool, scale: float = 1.0, once: bool = False,
-                 owners: list[int] | None = None) -> None:
+                 owners: list[int] | None = None, records: list[logging.LogRecord] | None = None) -> None:
     """Every recognised bar resolved in play order (see _resolve_rhythm); `once`: every page played once."""
     read: tuple[int, int] | None = None                    # the latest time signature read, in play order
+    printed = False                                         # `read` comes from a printed time signature
+    run: list[tuple[int, str, tuple[int, int], recognize.RawBar]] = []   # consecutive marked bars of another plain
+    #                                                           meter: (index in bars, at, meter, raw)
     if not once:
         text.wide, text.bar_of, text.page_bars, text.staff_raw = [], {}, {}, set()
     for page, raw_bars in raw_pages:
@@ -490,6 +513,7 @@ def _rhythm_bars(raw_pages, text: "_Text", bars: list[Bar], previous: dict, mete
                 k = sy.bars.index((raw.x0, raw.x1)) if (raw.x0, raw.x1) in sy.bars else None
                 signed = text.meters.get((page.index, raw.system, k))
                 read = signed or read
+                printed = printed or signed is not None
                 span = sy.span[k] if k is not None else 1
                 at = recognize.where(page.index, page.t0, 0.0).split(", x=")[0]
                 note = ("standard staff not read at x=" + ", ".join(f"{x:.0f}" for x in raw.staff_missing)
@@ -497,8 +521,35 @@ def _rhythm_bars(raw_pages, text: "_Text", bars: list[Bar], previous: dict, mete
                 out = rhythm.to_bars(raw, read or meter, u, len(bars) + 1, at, span, sy.span_cuts.get(k), pads, grid,
                                      note=note, free_meter=free, neighbour=previous.get(page.index),
                                      held=read is not None)
-                if read is not None and signed is None and len(out) == 1 and out[0].time_sig != read:
-                    read = out[0].time_sig
+                own = None
+                held = read or meter
+                if signed is not None or len(out) != 1:
+                    run = []
+                elif out[0].source == "spacing":
+                    if read is not None and out[0].time_sig != read:
+                        read = out[0].time_sig  # a video without marks: the overflowing bar's meter carries on (F-72a)
+                    run = []
+                elif (own := _own_meter(raw, held)) is None:
+                    run = []
+                elif printed and rhythm.bar_length(own) < rhythm.bar_length(held):
+                    run = []                    # short under a printed signature: its shortfall rest, never a change
+                else:
+                    # lead ruling F-P24a (+ cr-p2 ruling check): one marked bar whose confident marks sum to another
+                    # plain meter is an irregular bar (an excess, its own meter) or a shortfall (a rest inserted,
+                    # rhythm.to_bars). METER_CHANGE_BARS such bars in a row of the same meter change the held meter
+                    # from the first of them (rewritten in it without inserted rests) - for short bars only when the
+                    # held meter was not printed (voted, estimated, or itself taken from such a run)
+                    run = [r for r in run if r[2] == own] + [(len(bars), at, own, raw)]
+                    if len(run) >= layout.METER_CHANGE_BARS:
+                        first = run[0]
+                        if not once:
+                            log.warning("[rhythm] Bar %d (%s): meter change to %d/%d without a time signature? (%d "
+                                        "bars in a row sum to it; %d/%d before)", first[0] + 1, first[1], *own,
+                                        len(run), *held)
+                        _rewrite(run[:-1], own, bars, u, pads, grid, free, records)
+                        if out[0].time_sig != own:
+                            out = _rewritten(raw, own, len(bars) + 1, at, u, pads, grid, free, records)
+                        read, printed, run = own, False, []
                 if out[-1].source == "spacing":
                     previous[page.index] = out[-1].time_sig
                 if not once and not r and k is not None and sy.span[k] > 1 and raw.span == 1:
@@ -512,6 +563,34 @@ def _rhythm_bars(raw_pages, text: "_Text", bars: list[Bar], previous: dict, mete
                 bars += out
             if not once and not r and len(bars) >= start:
                 text.page_bars[page.index] = (start, len(bars))
+
+
+def _own_meter(raw: recognize.RawBar, read: tuple[int, int]) -> tuple[int, int] | None:
+    """The plain meter (rhythm.PLAIN) other than `read` that the bar's printed, confident marks sum to; None if they
+    sum to `read`, to no plain meter, or a mark is missing or low-confidence."""
+    length = rhythm.bar_length(read)
+    if not raw.events or any(e.mark is None or e.mark.confidence < 1.0 for e in raw.events):
+        return None
+    lengths = [rhythm.mark_length(e.mark, length) for e in raw.events]
+    if None in lengths or sum(lengths) == length:
+        return None
+    return rhythm.PLAIN.get(int(sum(lengths))) if sum(lengths) == int(sum(lengths)) else None
+
+
+def _rewritten(raw: recognize.RawBar, meter: tuple[int, int], bar_no: int, at: str, u, pads, grid, free: bool,
+               records: list[logging.LogRecord] | None) -> list[Bar]:
+    """The bar resolved again in `meter` (a meter change taken from bars in a row); its earlier WARNINGs dropped."""
+    if records is not None:
+        records[:] = [r for r in records if not r.getMessage().startswith(f"[rhythm] Bar {bar_no} (")]
+    return rhythm.to_bars(raw, meter, u, bar_no, at, 1, None, pads, grid, free_meter=free, held=True)
+
+
+def _rewrite(run: list, meter: tuple[int, int], bars: list[Bar], u, pads, grid, free: bool,
+             records: list[logging.LogRecord] | None) -> None:
+    """The earlier bars of a meter-change run written again in the new meter (in place)."""
+    for index, at, _, raw in run:
+        if bars[index].time_sig != meter:
+            bars[index] = _rewritten(raw, meter, index + 1, at, u, pads, grid, free, records)[0]
 
 
 def _replay(page: video.Page, raw_bars: list[recognize.RawBar], last: list,
@@ -632,10 +711,10 @@ def _check_page_times(pages: list[video.Page], beats: dict[int, float], bpm: int
 
 
 _RHYTHM_BAR = re.compile(r"^\[rhythm\] Bar (\d+) \(([^)]*)\): (.*)$")
-_NOTE_AT = re.compile(r"^(page (\d+) @ [\d:.]+(?:, system (\d+))?(?:, string \d+)?(?:, x=(\d+))?(?: \(working px\))?): "
+_NOTE_AT = re.compile(r"^((?:page|view) (\d+) @ [\d:.]+(?:, system (\d+))?(?:, string \d+)?(?:, x=(\d+))?(?: \(working px\))?): "
                       r"\[note\] (.*)$")
 _NOTE_BAR = re.compile(r"^\[note\] Bar (\d+): (.*)$")
-_JUMP = re.compile(r"^(page \d+ @ [\d:.]+): \[page\] (.*check bars (\d+)-(\d+))$")
+_JUMP = re.compile(r"^((?:page|view) \d+ @ [\d:.]+): \[page\] (.*check bars (\d+)-(\d+))$")
 
 
 def _notes_to_check(messages: list[str], raw_pages: list[tuple[video.Page, list[recognize.RawBar]]],
@@ -736,7 +815,7 @@ def _held_back(logger: logging.Logger):
 
 
 def _recognize(scan: video.VideoScan, progress: Progress, text: "_Text | None" = None,
-               release: bool = False) -> list[tuple[video.Page, list[recognize.RawBar]]]:
+               release: bool = False, tape: bool = False) -> list[tuple[video.Page, list[recognize.RawBar]]]:
     """Read every page's systems, run the per-video glyph consensus, then build the RawBars (architecture §4.3) with
     their rhythm marks (§4.4) and annotations (§4.5: chord names, pick strokes, time signatures into `text`)."""
     pages = scan.pages
@@ -750,8 +829,10 @@ def _recognize(scan: video.VideoScan, progress: Progress, text: "_Text | None" =
             log.warning("[page] Page %d (frames %d-%d): no TAB staff found; page skipped",
                         page.index + 1, page.first_frame, page.last_frame)
             continue
-        first.append((page, [recognize.read_system(page.ink, sy, page.index, i, page.t0, scale)
-                             for i, sy in enumerate(page.systems)]))
+        reads = [recognize.read_system(page.ink, sy, page.index, i, page.t0, scale) for i, sy in enumerate(page.systems)]
+        for read in reads:
+            read.tape = tape                    # edge segments of a tape view are partial bars (P2-3)
+        first.append((page, reads))
     if skipped > MAX_SKIPPED_PAGES * len(pages):
         raise ConversionError(f"No TAB staff found on {skipped} of {len(pages)} pages. "
                               "This video does not match the supported TAB layout.")
@@ -764,7 +845,8 @@ def _recognize(scan: video.VideoScan, progress: Progress, text: "_Text | None" =
     polarity = scan.profile.polarity if scan.profile else "light"
     for page, _, _ in finals:
         for k, sy in enumerate(page.systems):
-            for slot, meter in annotations.read_time_signatures(page, sy, polarity, scale=scale).items():
+            for slot, meter in annotations.read_time_signatures(page, sy, polarity, scale=scale,
+                                                                boxes=text.sig_boxes.setdefault(page.index, [])).items():
                 text.meters[(page.index, k, slot)] = meter     # kept as read (lead ruling on cr-wp7 M4)
                 log.info("Page %d system %d bar %d: time signature %d/%d read", page.index + 1, k + 1, slot + 1, *meter)
     _rhythm_marks(finals, text)
@@ -782,6 +864,186 @@ def _recognize(scan: video.VideoScan, progress: Progress, text: "_Text | None" =
     return [(page, [b for system_bars in per for b in system_bars]) for page, _, per in finals]
 
 
+def _recognize_tape(scan: video.VideoScan, progress: Progress, text: "_Text",
+                    release: bool = False) -> list[tuple[video.Page, list[recognize.RawBar]]]:
+    """Tape mode (ADR 0007): every view recognised as a page, then tape.merge's bars, grouped by view in tape order.
+    Recognition WARNINGs are held back while the views are read: a located one is reported only if the bar written
+    at its tape position comes from its view (otherwise it is about a reading not written: an edge segment or the
+    other view's copy of a bar, INFO); unlocated ones are reported as they are."""
+    scale = scan.profile.work_scale if scan.profile else 1.0
+    loggers = [logging.getLogger(f"gp8tab.{name}") for name in ("recognize", "stems", "annotations", "glyphs")]
+    marks = _Collect("(reject label)")
+    level = annotations.log.level
+    annotations.log.addHandler(marks)
+    if not annotations.log.isEnabledFor(logging.INFO):
+        annotations.log.setLevel(logging.INFO)     # the reject-label lines are INFO; the notice counts them
+    try:
+        with contextlib.ExitStack() as stack:
+            held = [stack.enter_context(_held_back(lg)) for lg in loggers]
+            raw_pages = _recognize(scan, progress, text, release, tape=True)
+    finally:
+        annotations.log.removeHandler(marks)
+        annotations.log.setLevel(level)
+    meter = text.meters[min(text.meters)] if text.meters else (4, 4)    # the first time signature read
+    placed = tape.merge(raw_pages, scale, meter)
+    _release_held(sorted((r for records in held for r in records), key=lambda r: r.created), raw_pages, placed,
+                  text.sig_boxes)
+    text.notices += _unconverted_marks(marks.records, {page.index: page for page, _ in raw_pages})
+    out: list[tuple[video.Page, list[recognize.RawBar]]] = []
+    for p in placed:
+        if out and out[-1][0] is p.page:
+            out[-1][1].append(p.bar)
+        else:
+            out.append((p.page, [p.bar]))
+    notice = (f"The TAB scrolls sideways (tape mode): {len(scan.pages)} views were joined into {len(placed)} bars by "
+              f"their positions on the tape.")
+    log.info(notice)
+    text.notices.append(notice)
+    return out
+
+
+_LOCATED = re.compile(r"(?:page|view) (\d+) @ [\d:.]+(?:, system (\d+))?(?:, string \d+)?, x=(-?\d+)")
+
+
+def _release_held(records: list[logging.LogRecord], raw_pages: list, placed: list[tape.Placed],
+                  sig_boxes: dict[int, list[tuple[float, float]]] | None = None) -> None:
+    """Re-emit held recognition WARNINGs of a tape video (see _recognize_tape). A located [note] one stays a WARNING
+    only if the written bar nearest to its tape position comes from its view (else it concerns a reading not
+    written). A located [technique]/[text] one concerns the place, not the reading: it stays once per place, whichever
+    view saw it and however it was read (lead, cr-p2 minor b). An unlocated one is reported once per conversion.
+    INFO instead, as no fret is lost (lead ruling 3, qa-glyph bar 73): a 'taller than a digit' mark within a strum
+    slash's head or a rest the stems reader took (their own x extent +- MARK_EVENT_PAD_S), a parenthesis message
+    (unread parenthesis, mark read as '(' or ')') within PAREN_TIE_DX_S of a written note on its string whose tie was
+    read anyway - never a plain unread fret (cr-p2) - and a fret-shaped mark inside a time signature
+    that was read (a digit chopped by line removal, qa-glyph bar 1)."""
+    pages = {page.index: page for page, _ in raw_pages}
+    taken = _taken_marks(raw_pages)
+    ties = {}
+    for p in placed:
+        ties.setdefault(p.page.index, []).extend((e.x, 6 - n.string) for e in p.bar.events for n in e.notes
+                                                 if n.tie_dest)
+    demoted = tops = read_ties = 0
+    kept: set[tuple] = set()
+    for record in records:
+        message = record.getMessage()
+        m = _LOCATED.search(message)
+        page = pages.get(int(m.group(1)) - 1) if m else None
+        if page is None or not placed:
+            if message in kept:
+                continue                        # the same unlocated WARNING from another view
+            kept.add(message)
+            logging.getLogger(record.name).handle(record)
+            continue
+        s = page.systems[0].s
+        mx = float(m.group(3))
+        x = page.offset + mx
+        string = re.search(r", string (\d+),", message)
+        if "taller than a digit" in message and any(a - layout.MARK_EVENT_PAD_S * s <= mx <= b + layout.MARK_EVENT_PAD_S
+                                                    * s for a, b in taken.get(page.index, [])):
+            note, tops = "(a strum slash or rest read by the stems reader)", tops + 1
+        elif "fret-shaped mark" in message and any(a - layout.MARK_EVENT_PAD_S * s <= mx <= b + layout.MARK_EVENT_PAD_S
+                                                   * s for a, b in (sig_boxes or {}).get(page.index, [])):
+            note, tops = "(a piece of the time signature read there)", tops + 1
+        elif any(t in message for t in ("parenthesis beside fret", "read '('", "read ')'")) and string and any(
+                abs(mx - ex) <= layout.PAREN_TIE_DX_S * s and k == int(string.group(1))
+                for ex, k in ties.get(page.index, [])):
+            note, read_ties = "(the tie at this note was read)", read_ties + 1
+        elif "[technique]" in message or "[text]" in message:
+            key = ("[technique]" in message, round(x / (layout.TAPE_DUP_S * s)))
+            note = None if key not in kept else "(the same mark, seen in another view)"
+            kept.add(key)
+            demoted += note is not None
+        elif min(placed, key=lambda p: max(p.x0 - x, x - p.x1, 0.0)).page is not page:
+            note, demoted = "(not written: a reading of a bar written from another view)", demoted + 1
+        else:
+            note = None
+        if note is not None:
+            record.levelno, record.levelname = logging.INFO, "INFO"
+            record.msg, record.args = note + " %s", (message,)
+        logging.getLogger(record.name).handle(record)
+    log.info("Tape: recognition WARNINGs logged as INFO: %d strum-slash tops or rests, %d parentheses of ties that were "
+             "read, %d about readings not written or seen twice", tops, read_ties, demoted)
+
+
+def _taken_marks(raw_pages: list) -> dict[int, list[tuple[float, float]]]:
+    """Per view, the x extent of every strum slash (its head runs SLASH_LEN_S up-right of its stem; a hollow one has
+    its own extent) and every rest the stems reader read."""
+    out: dict[int, list[tuple[float, float]]] = {}
+    for page, bars in raw_pages:
+        s = page.systems[0].s if page.systems else 0.0
+        for bar in bars:
+            for e in bar.events:
+                if e.kind == "slash":
+                    out.setdefault(page.index, []).append(e.extent or (e.x, e.x + layout.SLASH_LEN_S * s))
+                elif e.kind == "rest":
+                    out.setdefault(page.index, []).append((e.x, e.x))
+    return out
+
+
+class _Collect(logging.Handler):
+    """Records whose message contains `needle` (any level)."""
+    def __init__(self, needle: str) -> None:
+        super().__init__(logging.DEBUG)
+        self.needle = needle
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.needle in record.getMessage():
+            self.records.append(record)
+
+
+def _unconverted_marks(records: list[logging.LogRecord], pages: dict) -> list[str]:
+    """Tape mode: words above the staff read as reject labels (technique letters such as H/P next to the notes;
+    accents, arrows and other marks further up) are the video's norm (marlboro), so they are one notice and one
+    WARNING per category, not one per word; each place counts once on the tape (views overlap). Their INFO lines in
+    the log locate them."""
+    places: dict[str, set[int]] = {}
+    for record in records:
+        message = record.getMessage()
+        m = _LOCATED.search(message)
+        tag = "[technique]" if "[technique]" in message else "[text]"
+        page = pages.get(int(m.group(1)) - 1) if m else None
+        if page is None or not page.systems:
+            continue
+        x = page.offset + float(m.group(3))
+        places.setdefault(tag, set()).add(round(x / (layout.TAPE_DUP_S * page.systems[0].s)))
+    out = []
+    for tag, what in (("[technique]", "technique letters next to the notes (such as H/P)"),
+                      ("[text]", "other marks above the staff (such as accents or arrows)")):
+        if tag in places:
+            notice = (f"{len(places[tag])} {what} are not converted; the log lists them as 'is not a chord name'.")
+            if tag == "[technique]":
+                log.warning("[technique] %s", notice)
+            else:
+                log.warning("[text] %s", notice)
+            out.append(notice)
+    return out
+
+
+def _cursor_bpm(scan: video.VideoScan, meter: tuple[int, int], text: "_Text") -> int | None:
+    """Tape mode, no tempo typed or printed (ADR 0007 §6): cursor speed / bar pitch x beats per bar x 60, clamped to
+    BPM_MIN-BPM_MAX; WARNING and notice. The bar pitch is the median distance between consecutive barline groups of
+    one view."""
+    steps = [(c + d - a - b) / 2 for page in scan.pages for sy in page.systems
+             for (a, b), (c, d) in zip(sy.barlines, sy.barlines[1:])]
+    if scan.cursor_speed is None or not steps:
+        return None
+    pitch = float(statistics.median(steps))
+    raw = round(scan.cursor_speed / pitch * 4 * meter[0] / meter[1] * 60)
+    bpm = min(max(raw, layout.BPM_MIN), layout.BPM_MAX)
+    notice = (f"Tempo estimated from the playback cursor: {bpm} BPM (no tempo text read); set BPM if it is wrong.")
+    log.warning("[page] %s (cursor %.0f px/s, bar pitch %.0f px, %d/%d%s)", notice, scan.cursor_speed, pitch, *meter,
+                f"; {raw} BPM clamped" if raw != bpm else "")
+    text.notices.append(notice)
+    return bpm
+
+
+def _distinct(pages: list) -> list:
+    """Pages in order, each once (tape mode lists a view again when a bar of another view lies between)."""
+    seen: set[int] = set()
+    return [p for p in pages if not (id(p) in seen or seen.add(id(p)))]
+
+
 def _annotate(scan: video.VideoScan, finals: list[tuple[video.Page, list[recognize.SystemRead],
                                                         list[list[recognize.RawBar]]]], scale: float,
               text: _Text) -> None:
@@ -795,10 +1057,17 @@ def _annotate(scan: video.VideoScan, finals: list[tuple[video.Page, list[recogni
 def _annotate_pages(scan: video.VideoScan, finals: list, scale: float, text: _Text) -> None:
     polarity = scan.profile.polarity if scan.profile else "light"
     # the chord lines are read (and reported) here, once: annotate_page reuses the cached chord pass (WP7 7.5)
-    style = annotations.stroke_style([[m for sy in page.systems for m in
-                                       annotations.stroke_marks(page, sy, polarity, scale=scale)]
-                                      for page, _, _ in finals])
+    marks = [[m for sy in page.systems for m in annotations.stroke_marks(page, sy, polarity, scale=scale)]
+             for page, _, _ in finals]
+    style = annotations.stroke_style(marks)
     log.info("Pick strokes: %s", f"style {style}" if style else "none drawn in this video")
+    sure = sum(m.confident and not m.lone for page_marks in marks for m in page_marks)
+    if style is None and sure >= layout.STROKE_STYLE_MIN:
+        # F-P24b: marks shaped like pick strokes that never formed a style are not dropped silently
+        notice = (f"{sure} marks shaped like pick strokes were found, but not at one position over the pages; no pick "
+                  f"stroke is written.")
+        log.warning("[technique] %s", notice)
+        text.notices.append(notice)
     chords: list[annotations.Chord] = []
     numbers: list[dict] = []
     for page, _, per in finals:
@@ -1053,14 +1322,15 @@ def set_spans(items: list[tuple[staff.System, list[recognize.RawBar], recognize.
                          where, (b - a) / unit, unit)
 
 
-def check_ties(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], scale: float) -> None:
+def check_ties(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], scale: float, tape: bool = False) -> None:
     """Architecture §4.6 on the recognised notes, in play order (repeats included): a parenthesised note is a tie
     destination only if the latest earlier note on its string, on this or the directly preceding page, has the same
-    fret; otherwise it becomes a plain note with a located WARNING (a tie never links across a skipped page)."""
+    fret; otherwise it becomes a plain note with a located WARNING (a tie never links across a skipped page). `tape`:
+    the bars are tape.merge's, contiguous on the tape whatever view they were read in (a gap there is warned)."""
     last: dict[int, recognize.RawNote] = {}
     previous = None
     for page, bars in raw_pages:
-        if previous is not None and page.index != previous + 1:
+        if not tape and previous is not None and page.index != previous + 1:
             last.clear()                    # a page without a staff lies between: nothing to tie to
         previous = page.index
         # TODO(WP7): a repeated page re-runs the check, so its first notes may tie to the previous repetition

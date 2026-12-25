@@ -125,6 +125,8 @@ def pages_report(path: Path, turns_path: Path | None, allowed: list[int], t0: fl
 def fixtures_report(path: Path, raw_pages: list, messages: list[str]) -> int:
     """Compare the note events of every fixture page; print the differences. Returns the exit status (0 = match)."""
     fixture = json.loads(path.read_text(encoding="utf-8"))
+    if "tape" in fixture:
+        return _tape_fixtures_report(fixture, raw_pages, messages)
     status = 0
     for fp in fixture["pages"]:
         hit = [(page, bars) for page, bars in raw_pages if page.first_frame <= fp["frame"] <= page.last_frame]
@@ -144,6 +146,42 @@ def fixtures_report(path: Path, raw_pages: list, messages: list[str]) -> int:
         print(f"fixtures t={fp['t']} (page {page.index}): {notes} notes, "
               + ("exact" if not problems else f"{len(problems)} differences"))
         for line in problems[:20]:
+            print("  " + line)
+        status |= 1 if problems else 0
+    print("fixtures: " + ("all pages exact" if status == 0 else "DIFFERENT"))
+    return status
+
+
+def _tape_fixtures_report(fixture: dict, raw_pages: list, messages: list[str]) -> int:
+    """A tape video's fixture (ADR 0007): its pages are views, `bar_no` the tape bar number. Every fixture bar is
+    compared with the bar written at that place of the tape (raw_pages: tape.merge's bars in tape order, from
+    whichever view was written); the tape's bar count too. Located WARNINGs count from the views of those bars."""
+    written = [(page, bar) for page, bars in raw_pages for bar in bars]
+    status = 0
+    if len(written) != fixture["tape"]["bars"]:
+        print(f"fixtures: {len(written)} bars written, the tape has {fixture['tape']['bars']}")
+        status = 1
+    for fp in fixture["pages"]:
+        numbers = [b["bar_no"] for b in fp["bars"]]
+        if max(numbers) > len(written):
+            print(f"fixtures view {fp['view']}: bars {numbers} not all written")
+            status = 1
+            continue
+        hit = [written[n - 1] for n in numbers]
+        bars = [bar for _, bar in hit]
+        spans = [1] * len(bars)
+        located = [loc for index in sorted({page.index for page, _ in hit})
+                   for loc in fixture_cmp.warned(messages, index)]
+        where = f"view {fp['view']}"
+        problems = fixture_cmp.compare(fixture_cmp.expected(fp), fixture_cmp.got(bars, spans),
+                                       fixture_cmp.printed_bars(bars, spans), where, located, len(fp["bars"]))
+        problems += fixture_cmp.compare_rhythm(fixture_cmp.expected_rhythm(fp, spans),
+                                               fixture_cmp.got_rhythm(bars, 4 * layout.TIME_SIG[0], spans), where)
+        problems += fixture_cmp.compare_strokes(fp, bars, where)                  # the tape gate scores strokes
+        print(f"fixtures {where} (bars {numbers[0]}-{numbers[-1]}, written from views "
+              f"{sorted({page.index for page, _ in hit})}): " + ("exact" if not problems else
+                                                                f"{len(problems)} differences"))
+        for line in problems[:40]:
             print("  " + line)
         status |= 1 if problems else 0
     print("fixtures: " + ("all pages exact" if status == 0 else "DIFFERENT"))

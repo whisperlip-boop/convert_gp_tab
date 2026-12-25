@@ -916,3 +916,151 @@ def test_parenthesised_note_beside_a_plain_chord(s: float, light: bool, caplog: 
         bars, _ = _read_page(_placed(s, light, [(2.5, {"frets": QA_CHORD}), (3.6, {"frets": {0: "(5)"}})]))
     assert (5, 5, False, True) in _notes_of(bars)[1]
     assert not [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+# --- P2-3: edge bars of tape views (ADR 0007 §3) ---------------------------------------------------------------------
+
+def _tape_view(barlines: tuple[int, ...], digits: list[tuple[str, int, int]], w: int = 1400,
+               start: int = 0) -> np.ndarray:
+    """Light-on-dark view whose staff lines run from x `start` to the right frame edge (marlboro: both edges),
+    barlines only inside, summer digit crops pasted on the lines at (x, line)."""
+    s = 35                                      # the scale of the summer crops (as _page)
+    ys = [100 + s * k for k in range(6)]
+    img = np.full((400, w, 3), 20, np.uint8)
+    for y in ys:
+        cv2.line(img, (start, y), (w - 1, y), (230,) * 3, 1)
+    for x in barlines:
+        cv2.line(img, (x, ys[0]), (x, ys[-1]), (230,) * 3, 1)
+    for label, x, line in digits:
+        crop = _digit_crop(label)
+        h, cw = crop.shape
+        y0 = ys[line] - h // 2
+        img[y0 - 2:y0 + h + 2, x - 3:x + cw + 3] = 20
+        img[y0:y0 + h, x:x + cw][crop > 0] = 230
+    return img
+
+
+def _edge_bars(img: np.ndarray, tape: bool) -> list[recognize.RawBar]:
+    reads = _read([img] * 3)
+    for read in reads:
+        read.tape = tape
+    return [b for r in reads for b in recognize.finalize(r)]
+
+
+def test_partial_bars_at_both_view_edges_are_edge_bars(caplog: pytest.LogCaptureFixture) -> None:
+    """P2-3 gate: a view cut out of a tape has partial bars at both edges, bounded by the end of the staff lines and not
+    by a barline. They are flagged `edge` (tape.merge never emits them); the bars between two barlines are not. A
+    narrow sliver at the left edge holding a note is neither restored nor warned in tape mode: 0 WARNINGs."""
+    img = _tape_view((40, 600, 1160), [("3", 14, 2), ("1", 300, 1), ("0", 880, 3), ("2", 1300, 4)])
+    with caplog.at_level(logging.WARNING):
+        bars = _edge_bars(img, tape=True)
+    assert [(b.edge, b.restored) for b in bars] == [(True, False), (False, False), (False, False), (True, False)]
+    assert [[n.fret for e in b.events for n in e.notes] for b in bars] == [[3], [1], [0], [2]]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_edge_sliver_outside_tape_mode_is_restored_as_before(caplog: pytest.LogCaptureFixture) -> None:
+    """Phase 1 behaviour is unchanged: the narrow sliver holding a note is restored as a bar with its WARNING; it is
+    flagged `edge` too, and so is the wide last bar ending at the line end (no edge barline in an unseen video)."""
+    img = _tape_view((40, 600, 1160), [("3", 14, 2), ("1", 300, 1), ("0", 880, 3), ("2", 1300, 4)])
+    with caplog.at_level(logging.WARNING):
+        bars = _edge_bars(img, tape=False)
+    assert [(b.edge, b.restored) for b in bars] == [(True, True), (False, False), (False, False), (True, False)]
+    assert any("narrow segment holds 1 note/rest events; restored as a bar" in r.getMessage() for r in caplog.records)
+
+
+MARLBORO = ROOT / "sample_data" / "tuki. - マルボロ.mp4"
+
+
+@pytest.mark.skipif(not MARLBORO.exists(), reason="marlboro video not found")
+def test_stacked_tie_parentheses_column_is_four_tie_destinations() -> None:
+    """marlboro bar 25 (view 8, frames 4378-4498; qa-glyph's fixture view 7): the column '(1)(1)(1)(0)' has its
+    parentheses joined into two wavy chains; the stem opening took a 1-px sliver out of each, splitting the
+    parentheses. They are one stroke's slivers, not stems: all four notes are tie destinations."""
+    frames = _frames(MARLBORO, [4378, 4438, 4498])
+    images = [video._work(frames[n], 1.875) for n in (4378, 4438, 4498)]
+    sy = staff.find_systems(images[1], "light")[0]
+    mask = np.logical_and.reduce([ink.ink_mask(i, "light", sy.s) for i in images])
+    read = recognize.read_system(mask, sy, 7, 0, 69.2, 1.875)
+    recognize.consensus([read])
+    column = [e for b in recognize.finalize(read) for e in b.events if 1590 < e.x < 1650]
+    assert len(column) == 1
+    assert sorted((5 - n.string, n.fret, n.tie_dest) for n in column[0].notes) == [
+        (0, 1, True), (1, 1, True), (2, 1, True), (3, 0, True)]
+
+
+
+def test_staff_start_inside_the_frame_is_the_tape_start(caplog: pytest.LogCaptureFixture) -> None:
+    """cr-p2 M2: in a tape view only a staff end AT the frame edge is a cut (edge bar). A staff that starts inside the
+    frame without a start barline is the tape's start: its first bar is complete and written."""
+    img = _tape_view((600, 1160), [("3", 300, 2), ("1", 880, 1), ("2", 1300, 4)], start=150)
+    bars = _edge_bars(img, tape=True)
+    assert [b.edge for b in bars] == [False, False, True]
+
+
+def test_fixture_strokes_are_compared_per_event() -> None:
+    """Lead (F-P24e/g): the tape fixture gate scores pick strokes - an event whose stroke differs from the fixture's
+    (up written down, or none) is a difference; matching strokes and events the fixture leaves without one are not."""
+    page = {"bars": [{"events": [{"kind": "notes", "stroke": "down"}, {"kind": "slash", "stroke": "up"},
+                                 {"kind": "slash", "stroke": "down"}, {"kind": "rest", "stroke": None}]}]}
+    events = [recognize.RawEvent(10, "notes", [], stroke="down"), recognize.RawEvent(20, "slash", [], stroke="down"),
+              recognize.RawEvent(30, "slash", [], stroke=None), recognize.RawEvent(40, "rest", [])]
+    bar = recognize.RawBar(0, 0, 0, 0, 100, events, [], [])
+    problems = fixture_cmp.compare_strokes(page, [bar], "view 0")
+    assert problems == ["view 0 bar 0: slash event stroke down, expected up",
+                        "view 0 bar 0: slash event stroke None, expected down"]
+
+
+def test_stem_beside_a_broken_column_stays_a_stem() -> None:
+    """cr-p2 R2-2: a 1-px stem across the strings with an anti-aliased partner column (ink on 90 % of its rows, broken
+    every 10 rows) is a straight stroke, not a scalloped parenthesis chain: it stays a stem."""
+    s = 30.0
+    ys = [100 + s * k for k in range(6)]
+    region = np.zeros((300, 300), np.uint8)
+    for y in ys:
+        region[int(y), :] = 1
+    region[90:260, 100] = 1                                    # the stem
+    partner = np.ones(170, np.uint8)
+    partner[::10] = 0                                          # broken every 10 rows: runs shorter than the opening
+    region[90:260, 101] = partner
+    glyph, vertical = recognize._structure(region, s)
+    before = int(vertical[:, 100].sum())
+    recognize._stroke_slivers(region, glyph, vertical, [y for y in ys])
+    assert before > 0 and int(vertical[:, 100].sum()) == before
+
+
+def _sliver_region(width: int, scalloped: bool) -> tuple[np.ndarray, list[float]]:
+    """Six lines (s 30); a vertical run of `width` px at x 100 across the strings; beside it either a scalloped chain
+    (ink 2 px wide left of it on alternate 15-row stretches, right of it on the others) or a straight anti-aliased
+    partner column on its right broken every 10 rows."""
+    ys = [100 + 30.0 * k for k in range(6)]
+    region = np.zeros((300, 300), np.uint8)
+    for y in ys:
+        region[int(y), :] = 1
+    region[90:260, 100:100 + width] = 1
+    for r in range(90, 260):
+        if scalloped:
+            if (r // 15) % 2:
+                region[r, 98:100] = 1
+            else:
+                region[r, 100 + width:102 + width] = 1
+        elif r % 10:
+            region[r, 100 + width] = 1
+    return region, ys
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_scalloped_sliver_goes_back_to_the_glyph_mask(width: int) -> None:
+    """marlboro bar 13 (the page mask of view 4): the stem opening took a 2-px sliver out of the "(1)(1)(1)(3)" chain; a
+    run up to 2 px wide with scalloped side ink is given back; a stem of that width beside a straight partner column
+    stays a stem."""
+    region, ys = _sliver_region(width, True)
+    glyph, vertical = recognize._structure(region, 30.0)
+    assert vertical[:, 100].sum() > 0
+    recognize._stroke_slivers(region, glyph, vertical, ys)
+    assert vertical[90:260, 100:100 + width].sum() == 0
+    region, ys = _sliver_region(width, False)
+    glyph, vertical = recognize._structure(region, 30.0)
+    before = int(vertical[:, 100].sum())
+    recognize._stroke_slivers(region, glyph, vertical, ys)
+    assert before > 0 and int(vertical[:, 100].sum()) == before

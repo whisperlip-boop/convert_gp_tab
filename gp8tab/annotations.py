@@ -646,6 +646,7 @@ class StrokeMark:
     runner: tuple[str, float]
     confident: bool
     dy: float = 0.0             # distance of its centre from the top line (above) or bottom line (below), s
+    lone: bool = False          # read closer to a letter but alone on its line: never makes a style (cr-p2)
 
 
 @dataclass(frozen=True)
@@ -660,7 +661,7 @@ def stroke_style(marks: list[list[StrokeMark]]) -> StrokeStyle | None:
     and offset of the confident marks; a style needs at least STROKE_STYLE_MIN of them within STROKE_STYLE_TOL s of
     it on at least STROKE_STYLE_PAGES pages (marks repeated at one y over many columns). None: the video draws
     none, and no stroke is ever emitted for it (chauchau: a 'D' of "Distortion", a fermata)."""
-    sure = [(k, m) for k, page in enumerate(marks) for m in page if m.confident]
+    sure = [(k, m) for k, page in enumerate(marks) for m in page if m.confident and not m.lone]
     tol = layout.STROKE_STYLE_TOL
 
     def near(m: StrokeMark, ref: StrokeMark) -> bool:
@@ -690,20 +691,30 @@ def _marks(mask: np.ndarray, system: staff.System, taken: list[Box]) -> list[Str
     top, bottom = system.string_y[0], system.string_y[-1]
     used = {(b.x, b.y) for b in taken}
     out = []
-    for b in components(mask, s):
+    every = components(mask, s)
+    for b in every:
         if (b.x, b.y) in used or not layout.STROKE_H_S[0] * s <= b.h <= layout.STROKE_H_S[1] * s:
             continue
-        above = top - layout.STROKE_ABOVE_S * s <= b.y and b.y1 <= top
+        above = top - layout.STROKE_ABOVE_S * s <= (b.y + b.y1) / 2 and b.y1 <= top   # by its centre (marlboro 2.6 s)
         below = bottom + layout.STROKE_BELOW_S[0] * s <= b.y and b.y1 <= bottom + layout.STROKE_BELOW_S[1] * s
         if not (above or below) or not system.x0 - s <= b.x <= system.x1 + s:
             continue
         crop = mask[b.y:b.y1, b.x:b.x1].astype(np.uint8)
         labels, sure = top_labels(crop, "stroke")
-        if labels[0][1] <= max(top_labels(crop, group)[0][0][1] for group in ("chord", "meta")):
-            continue            # closer to a text character ('n' of "Clean tone" is a down-stroke shape: chauchau)
+        text = max(top_labels(crop, group)[0][0][1] for group in ("chord", "meta"))
+        lone = labels[0][1] <= text
+        if lone and _in_word(b, every, s):
+            continue            # closer to a text character ('n' of "Clean tone" is a down-stroke shape: chauchau);
+            #                     a mark alone on its line is no letter of a word (marlboro's open box read 'M')
         dy = (top - (b.y + b.y1) / 2) / s if above else ((b.y + b.y1) / 2 - bottom) / s
-        out.append(StrokeMark((b.x + b.x1) / 2, labels[0][0], above, labels[0][1], labels[1], sure, dy))
+        out.append(StrokeMark((b.x + b.x1) / 2, labels[0][0], above, labels[0][1], labels[1], sure, dy, lone))
     return sorted(out, key=lambda m: m.x)
+
+
+def _in_word(b: Box, boxes: list[Box], s: float) -> bool:
+    """Another component on b's line (overlapping its rows) within STROKE_WORD_GAP_S of it: b is a letter of a word."""
+    gap = layout.STROKE_WORD_GAP_S * s
+    return any(o is not b and o.y < b.y1 and b.y < o.y1 and o.x - gap < b.x1 and b.x - gap < o.x1 for o in boxes)
 
 
 def stroke_marks(page, system: staff.System, polarity: str | None = None, image: np.ndarray | None = None,
@@ -962,7 +973,8 @@ def _digits(mask: np.ndarray, boxes: list[Box], char_w: float) -> list[glyphs.Ma
 
 
 def read_time_signatures(page, system: staff.System, polarity: str | None = None, image: np.ndarray | None = None,
-                         scale: float = 1.0) -> dict[int, tuple[int, int]]:
+                         scale: float = 1.0, boxes: list[tuple[float, float]] | None = None
+                         ) -> dict[int, tuple[int, int]]:
     """Time signatures at the start of any bar (ADR 0005 §5): in the first TIME_SIG_WINDOW_S of the bar (after the
     TAB clef letters, if any), in the TAB or in the 5-line staff above it, a numerator (one or two digits) stacked
     over a denominator, each TIME_SIG_H_S tall in units of their own staff's spacing, read with the 'meter'
@@ -978,6 +990,7 @@ def read_time_signatures(page, system: staff.System, polarity: str | None = None
         polarity: As for read_chords.
         image: As for read_chords.
         scale: As for read_chords.
+        boxes: If given, receives the x range (page px) of every time signature read.
 
     Returns:
         Bar slot (index into system.bars) -> (numerator, denominator) starting there.
@@ -1022,6 +1035,8 @@ def read_time_signatures(page, system: staff.System, polarity: str | None = None
                                 meter, out[slot])
                     continue
                 out[slot] = meter
+                if boxes is not None:
+                    boxes.append((float(min(u.x for u in ups + [low])), float(max(u.x1 for u in ups + [low]))))
                 log.info("%s: time signature %d/%d", at, *meter)
     return out
 
@@ -1079,15 +1094,23 @@ def text_lines(image: np.ndarray | None, polarity: str, s: float, systems: list[
                mask: np.ndarray | None = None) -> list[list[Options]]:
     """Every text line outside the staff bands (of `image`'s ink, or of the given ink `mask`) as its characters'
     top meta labels (a ' ' entry between words), top to bottom."""
+    return [chars for chars, _, _ in _text_lines(image, polarity, s, systems, mask)]
+
+
+def _text_lines(image: np.ndarray | None, polarity: str, s: float, systems: list[staff.System],
+                mask: np.ndarray | None = None) -> list[tuple[list[Options], list[np.ndarray | None], float]]:
+    """text_lines with each character's crop (None for the ' ' entries) and the line's character width."""
     mask = text_mask(ink.ink_mask(image, polarity, s) if mask is None else mask, systems)
     out = []
     for line in sorted(lines_of(components(mask, s)), key=lambda line: min(b.y for b in line)):
         narrow = [b.w for b in line if b.w <= b.h]
         char_w = float(np.median(narrow)) if narrow else layout.CHAR_W_RATIO * float(np.median([b.h for b in line]))
         chars: list[Options] = []
+        crops: list[np.ndarray | None] = []
         for word in words_of(line):
             if chars:
                 chars.append([(" ", 1.0)])
+                crops.append(None)
             for b in word:
                 crop = mask[b.y:b.y1, b.x:b.x1].astype(np.uint8)
                 # touching serif letters ('Tun' of chauchau's "Tune down") are read as the pieces split() finds
@@ -1095,7 +1118,8 @@ def text_lines(image: np.ndarray | None, polarity: str, s: float, systems: list[
                           if layout.CHAR_SPLIT_W * char_w < crop.shape[1] <= layout.CHORD_MAX_CHARS * char_w
                           and not top_labels(crop, "meta")[1] else None) or [crop]
                 chars += [top_labels(p, "meta")[0] for p in pieces]
-        out.append(chars)
+                crops += pieces
+        out.append((chars, crops, char_w))
     return out
 
 
@@ -1143,6 +1167,64 @@ def _number(chars: list[Options], start: int, digits: int) -> int | None:
     return None
 
 
+def _digit(crop: np.ndarray) -> glyphs.Match:
+    """The crop read among the digits only (best digit, runner-up the next digit)."""
+    refs = glyphs.references("meta")
+    row = glyphs.label_scores(glyphs.normalize(_tight(crop))[None], refs)[0]
+    order = sorted((j for j, label in enumerate(refs.labels) if label in DIGITS), key=lambda j: -row[j])
+    return glyphs.Match(refs.labels[order[0]], float(row[order[0]]), refs.labels[order[1]], float(row[order[1]]))
+
+
+def _digit_run(crop: np.ndarray, char_w: float, most: int) -> list[glyphs.Match] | None:
+    """A crop as 1..`most` touching digits, each confident among the digits: the whole crop, else cuts at the local
+    ink minima of its columns (as `split`), the segmentation with the best mean score; None if there is none."""
+    cols = crop.sum(axis=0)
+    w = crop.shape[1]
+
+    def read(a: int, b: int, left: int) -> list[glyphs.Match] | None:
+        piece = crop[:, a:b]
+        if not piece.any() or left < 1:
+            return None
+        whole = _digit(piece)
+        best = [whole] if whole.confident else None
+        if left > 1 and b - a > layout.CHAR_SPLIT_W * char_w:
+            lo, hi = a + max(1, int(layout.SPLIT_MARGIN * (b - a))), a + int((1 - layout.SPLIT_MARGIN) * (b - a))
+            for c in sorted((c for c in range(lo, hi) if cols[c] <= min(cols[c - 1], cols[c + 1])),
+                            key=lambda c: cols[c])[:layout.SPLIT_CUTS]:
+                first = read(a, c, 1)
+                rest = read(c, b, left - 1) if first else None
+                if first and rest and (best is None or np.mean([m.score for m in first + rest])
+                                       > np.mean([m.score for m in best])):
+                    best = first + rest
+        return best
+
+    return read(0, w, most)
+
+
+def _split_number(chars: list[Options], crops: list[np.ndarray | None], start: int, digits: int,
+                  char_w: float) -> int | None:
+    """One attempt at a number that _number could not read (marlboro's '80': two touching digits read '.' or 'm'):
+    the first word after the keyword that is not a confident '=' or ':' is read as digits only - after a tempo
+    keyword only a number can follow - each component at least META_DIGIT_H of the word's tallest split into touching
+    digits, every digit confident among the digits. None if that fails."""
+    k = start
+    while k < len(chars) and (crops[k] is None or chars[k][0][0] in "=:" and _sure(chars[k])):
+        k += 1
+    word = []
+    while k < len(chars) and crops[k] is not None:
+        word.append(crops[k])
+        k += 1
+    found: list[glyphs.Match] = []
+    for crop in word:
+        if crop.shape[0] < layout.META_DIGIT_H * max(c.shape[0] for c in word):
+            continue                # not a digit of the number (marlboro: a piece of the playback cursor, 22 x 3 px)
+        got = _digit_run(crop, char_w, digits - len(found))
+        if got is None:
+            return None
+        found += got
+    return int("".join(m.label for m in found)) if found else None
+
+
 def _agree(what: str, hits: list[tuple[int, int, str]], where_: list[str] | None = None) -> int | None:
     """The value of a capo / tempo read in several sources (value, source index, line): all agree, or a strict
     majority (the others WARNed); else none, WARNed with the readings (lead, A3)."""
@@ -1182,16 +1264,16 @@ def read_meta(images: list[np.ndarray], profile, systems: list[list[staff.System
         Capo (1-12) and tempo (30-300) when their confident readings agree over the sources (images first, then
         the runs; source k in the WARNINGs); a tuning line gives one WARNING (standard tuning is written).
     """
-    sources = [text_lines(image, profile.polarity, profile.s, systems[k] if systems else [])
+    sources = [_text_lines(image, profile.polarity, profile.s, systems[k] if systems else [])
                for k, image in enumerate(images)]
-    sources += [text_lines(None, profile.polarity, profile.s, [], stable_mask(run, profile.polarity))
+    sources += [_text_lines(None, profile.polarity, profile.s, [], stable_mask(run, profile.polarity))
                 for run in segments or [] if run]
     capos: list[tuple[int, int, str]] = []
     tempos: list[tuple[int, int, str]] = []
     tuning = False
     evidence: list[str] = []
     for k, lines in enumerate(sources):
-        for chars in lines:
+        for chars, crops, char_w in lines:
             text = _plain(chars)
             found = False
             for words, digits, lo, hi, hits, what in ((CAPO_WORDS, 2, 1, 12, capos, "capo"),
@@ -1200,7 +1282,15 @@ def read_meta(images: list[np.ndarray], profile, systems: list[list[staff.System
                 if end is None:
                     continue
                 value = _number(chars, end, digits)
-                if value is None:
+                split = False
+                if value is None and what == "tempo":
+                    value = _split_number(chars, crops, end, digits, char_w)
+                    if value is not None:
+                        split = True
+                        text = f"{text} (number read as digits: {value})"
+                        log.info("%s: tempo number read as touching digits: %d", where[k] if where and k < len(where)
+                                 else f"source {k}", value)
+                if value is None or split and not lo <= value <= hi:    # a split out of range is no tempo (minor c)
                     log.warning("[text] %s text '%s' in %s without a confident number; not applied", what,
                                 text, where[k] if where and k < len(where) else f"source {k}")
                 elif lo <= value <= hi:

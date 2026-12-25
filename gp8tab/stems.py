@@ -135,8 +135,20 @@ def _stems(mask: np.ndarray, system: System, style: Style | None) -> tuple[list[
     cands = []                                   # (x0, top, width, bottom, label)
     for k in range(1, n):
         cx, cy, cw, ch, _ = stats[k]
-        if cw <= layout.STEM_MAX_W_S * s and cy + ch - 1 + r0 > y5 + layout.STEM_BELOW_S * s:
-            cands.append((cx + x0, cy + r0, cw, cy + ch - 1 + r0, k))
+        if cy + ch - 1 + r0 <= y5 + layout.STEM_BELOW_S * s:
+            continue
+        if cw > layout.STEM_MAX_W_S * s:
+            # the box may be widened by a flag or beam start at the tip (marlboro bar 47: 5-px stems in 10-11 px
+            # boxes): the stem's width is the median width of its rows
+            rows = (vlabels[cy:cy + ch, cx:cx + cw] == k).sum(axis=1)
+            if float(np.median(rows)) > layout.STEM_MAX_W_S * s:
+                continue
+            cols = np.flatnonzero((vlabels[cy:cy + ch, cx:cx + cw] == k).sum(axis=0) >= ch / 2)
+            if not cols.size:
+                continue                        # no column runs its height: not a stem
+            # the stem's own width is its median row width (the dot allowance scales with it, bar 49)
+            cx, cw = cx + int(cols[0]), max(int(cols[-1] - cols[0] + 1), int(round(float(np.median(rows)))))
+        cands.append((cx + x0, cy + r0, cw, cy + ch - 1 + r0, k))
     if style is None:
         # long stems (starting near the staff) define the tip row; letters or text further out never start near it
         long_ = [c for c in cands if c[1] <= y5 + layout.STEM_SHORT_TOP_S * s]
@@ -157,12 +169,14 @@ def _stems(mask: np.ndarray, system: System, style: Style | None) -> tuple[list[
     digits = _digit_pixels(probe & ~strokes, system.string_y, s)
     xmap = np.where(digits, 0, _x_response(probe, s))
     out = []
+    stem_w = float(np.median([cw for _, _, cw, _, _ in stems])) if stems else None   # the system's stem width
     for cx, top, cw, bottom, _ in stems:
         x = cx + (cw - 1) / 2
         short = top > y5 + layout.STEM_SHORT_TOP_S * s
         beams = _beams(mask, x, cw, bottom, s)
-        dots = _dots(marks, x, cw, bottom, s)
-        head = "note" if short else _head(marks, probe, xmap, digits, system, x, top, s, under_note)
+        dots = _dots(marks, x, cw, bottom, s, stem_w)
+        head = _short_head(marks, digits, system, x, s) if short else _head(marks, probe, xmap, digits, system, x, top, s,
+                                                                        under_note)
         value = 2 if short else VALUES.get(beams)
         out.append(Stem(x, top, bottom, "below", short, beams, dots, head, value, 1.0 if value else 0.0))
     out.sort(key=lambda st: st.x)
@@ -199,18 +213,41 @@ def _beams(mask: np.ndarray, x: float, cw: int, tip: int, s: float, reach_s: flo
     return best
 
 
-def _dots(marks: np.ndarray, x: float, cw: int, tip: int, s: float) -> int:
+def _dots(marks: np.ndarray, x: float, cw: int, tip: int, s: float, stem_w: float | None = None) -> int:
     """Augmentation dot: a small blob DOT_DX_S right of the stem, from DOT_ABOVE_S above the tip (inside a beamed
     group the dot sits above the beam, dream t=105 s: 0.76 s) to DOT_BELOW_S below it. The window starts 2 px past
-    the stem's edge (its edge pixels are not a dot) and the blob is roughly round."""
+    the stem's edge (its edge pixels are not a dot) and the blob is roughly round: within DOT_SIZE_S, or a filled disc
+    up to DOT_DISC_MAX_S (thick glowing ink: marlboro's 0.31-0.34 s dots)."""
     h, w = marks.shape
     xa, xb = int(np.ceil(x + cw / 2)) + 2, int(x + layout.DOT_DX_S[1] * s)
     ya, yb = int(tip - layout.DOT_ABOVE_S * s), int(tip + layout.DOT_BELOW_S * s)
     win = marks[max(0, ya):min(h, yb), max(0, xa):min(w, xb)].astype(np.uint8)
     n, _, stats, _ = cv2.connectedComponentsWithStats(win, connectivity=8)
     lo, hi = layout.DOT_SIZE_S[0] * s, layout.DOT_SIZE_S[1] * s
-    return int(any(lo <= stats[k, 2] <= hi and lo <= stats[k, 3] <= hi and 0.5 <= stats[k, 2] / stats[k, 3] <= 2
-                   for k in range(1, n)))
+    # larger dots only where the system's stems are thick (marlboro); thin-stem videos keep DOT_SIZE_S (cr-p2)
+    big = min(layout.DOT_DISC_MAX_S * s, max(hi, layout.DOT_STEM_W * (cw if stem_w is None else stem_w)))
+
+    def dot(k: int) -> bool:
+        w, h, area = stats[k, 2], stats[k, 3], stats[k, 4]
+        if lo <= w <= hi and lo <= h <= hi and 0.5 <= w / h <= 2:
+            return True
+        # a larger blob only as a filled disc (marlboro's glowing dots; chauchau bars 16/56 hold looser blobs there)
+        return (hi < max(w, h) <= big and min(w, h) >= lo and 1 / layout.DOT_DISC_ASPECT <= w / h
+                <= layout.DOT_DISC_ASPECT and area >= layout.DOT_DISC_FILL * w * h)
+
+    return int(any(dot(k) for k in range(1, n)))
+
+
+def _short_head(marks: np.ndarray, digits: np.ndarray, system: System, x: float, s: float) -> str:
+    """A short (half-note) stem is a note's when a fret digit or other ink (a ringed fret: dream t=113 s) stands in the
+    staff above it (line-free ink within STEM_EVENT_DX_S), else a stem-only tie (marlboro bar 25: a half held by tie
+    arcs from the column before)."""
+    dx = int(round(layout.STEM_EVENT_DX_S * s))
+    ya = max(0, int(system.string_y[0] - layout.HEAD_ABOVE_S * s))
+    yb = int(np.ceil(system.string_y[-1] + layout.HEAD_GAP_S * s))
+    cols = slice(max(0, int(x) - dx), int(x) + dx + 1)
+    ink_rows = marks[ya:yb, cols].sum(axis=1) >= max(1, layout.HEAD_MIN_PX)
+    return "note" if digits[ya:yb, cols].any() or ink_rows.any() else "none"
 
 
 def _head(marks: np.ndarray, probe: np.ndarray, xmap: np.ndarray, digits: np.ndarray, system: System, x: float,
@@ -797,6 +834,12 @@ def event_marks(bars: list, marks: Marks, s: float, bar_len: float | list[float]
             value, dots = LENGTH_VALUE.get(length, (None, 0))
             if value is None:
                 warnings.append(f"[rhythm] long note reads {length:g} 16ths, which is no single note value")
+            if stem == "none" and len(bar.events) > 1 and not e.ringed:
+                # no stem = fills the bar, yet the bar holds other events: a contradiction (marlboro: a lost stem or
+                # flag), a low-confidence mark the resolver may correct (lead, F-P24c); its WARNING stays. A ringed
+                # note keeps its fixed long-note value (the ring is its own evidence)
+                row.append(EventMark(value, dots, False, warnings, layout.CONTRADICTED_CONFIDENCE, False))
+                continue
             row.append(EventMark(value, dots, False, warnings, item.confidence if item else 1.0, value is not None))
         out.append(row)
     return out

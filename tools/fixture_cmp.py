@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gp8tab import recognize  # noqa: E402
 
-LOCATION = re.compile(r"page (\d+) @ [^,]*, string (\d+), x=(\d+)")
+LOCATION = re.compile(r"(?:page|view) (\d+) @ [^,]*, string (\d+), x=(\d+)")
 
 
 def expected(page: dict) -> list[tuple[int, tuple[str, ...], bool, bool, bool]]:
@@ -202,6 +202,23 @@ def compare_rhythm(exp: list[tuple], rec: list[tuple], where: str) -> list[str]:
         added = [r for d, r in enumerate(rec[j1:j2]) if d not in pairs]
         problems += [f"{where} bar {bar}: {kind} event missing" for bar, kind, *_ in lost if kind != "notes"]
         problems += [f"{where} bar {bar}: extra {kind} event" for bar, kind, *_ in added if kind != "notes"]
+    return problems
+
+
+def compare_strokes(page: dict, bars: list[recognize.RawBar], where: str) -> list[str]:
+    """Pick-stroke differences (lead, F-P24e/g): on events aligned by bar and kind, the fixture's stroke ("down",
+    "up" or None = no mark) against the recognised one. Missing or extra events are compare_rhythm's."""
+    exp = [(k, e["kind"], e.get("stroke")) for k, bar in enumerate(page["bars"]) for e in bar["events"]]
+    rec = [(k, e.kind, e.stroke) for k, bar in enumerate(bars) for e in bar.events]
+    a = [f"{b}|{kind}" for b, kind, _ in exp]
+    b = [f"{b}|{kind}" for b, kind, _ in rec]
+    problems = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op != "equal":
+            continue
+        for (bar, kind, want), (_, _, got) in zip(exp[i1:i2], rec[j1:j2]):
+            if want != got:
+                problems.append(f"{where} bar {bar}: {kind} event stroke {got}, expected {want}")
     return problems
 
 

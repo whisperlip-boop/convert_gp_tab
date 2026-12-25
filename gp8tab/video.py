@@ -1,5 +1,5 @@
 """Video -> profile and pages (ADR 0003): probe, relative hard-cut detection on the staff-region ink, confirmation by
-page masks, screens, slide/cursor refusal, repeat count and tempo.
+page masks, screens, repeat count; sliding "tape" videos: views with measured tape offsets (ADR 0007).
 
 Tempo and the final repeat counts come from the bars written per page (pipeline, architecture §4.5); the scan's
 repeat is a page-length estimate (annotations use it for in-page text changes).
@@ -22,7 +22,6 @@ from . import ink, layout, staff
 log = logging.getLogger(__name__)
 
 NO_STAFF = "No TAB staff found in this video."
-SIDEWAYS = "This video moves the TAB sideways instead of turning pages; not supported yet."
 
 
 class VideoError(Exception):
@@ -58,6 +57,9 @@ class Page:
     systems: list[staff.System] = field(default_factory=list)
     text_change: int | None = None          # frame from which the text bands differ (chords/strokes changed in-page)
     late_image: np.ndarray | None = None    # a frame at/after text_change
+    shift: float = 0.0           # tape mode: measured slide from the previous view, working px (0 for the first)
+    offset: float = 0.0          # tape mode: tape x of this view's left edge, working px (sum of the shifts)
+    cursor: tuple[tuple[float, float], tuple[float, float]] | None = None   # first/last cursor sighting: (s, working x)
 
 
 @dataclass
@@ -82,6 +84,8 @@ class VideoScan:
     frames_decoded: int = 0      # < profile.frames when the decode stopped early (WARNING; shown in the summary, WP7)
     notices: list[str] = field(default_factory=list)   # end-of-run notices (small notation, ADR 0006 §4; WP7)
     path: Path | None = None     # the video read (capo/tempo text from frame runs, WP7)
+    tape: bool = False           # >= TAPE_SLIDES slides: the pages are overlapping views of a tape (ADR 0007)
+    cursor_speed: float | None = None   # median speed of the moving cursor, working px/s (None: no cursor)
 
 
 def _open(path: Path) -> tuple[cv2.VideoCapture, int, int, float, int]:
@@ -114,15 +118,68 @@ def _region(frame: np.ndarray, profile: VideoProfile) -> tuple[np.ndarray, np.nd
     crop = frame[r0:r0 + (r1 - r0) // q * q, :frame.shape[1] // q * q]
     if q > 1:
         crop = cv2.resize(crop, (crop.shape[1] // q, crop.shape[0] // q), interpolation=cv2.INTER_AREA)
+    return _scan_mask(crop, profile)
+
+
+def _scan_mask(crop: np.ndarray, profile: VideoProfile) -> tuple[np.ndarray, np.ndarray]:
     gray = ink.normalise(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), profile.polarity).astype(np.int16)
-    return ink.ink_mask(crop, profile.polarity, profile.s / q), gray
+    return ink.ink_mask(crop, profile.polarity, profile.s / profile.scale), gray
 
 
-def _change(a: tuple[np.ndarray, np.ndarray], b: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
-    """Ink pixels that changed between two scan frames *and* whose grey changed by >= INK_MIN. Re-encoding at
-    keyframes flips mask pixels near the ink threshold by a few grey levels (chauchau: 11-20 digit areas, all
-    removed by this gate); a page turn changes real strokes (smallest summer turn: 7 digit areas after the gate)."""
-    return (a[0] ^ b[0]) & (np.abs(a[1] - b[1]) >= layout.INK_MIN)
+def _scan_region(frame: np.ndarray, profile: VideoProfile) -> tuple[np.ndarray, np.ndarray]:
+    """_region of a frame as decoded. With k != 1 the staff strip is cut from the decoded frame and resized once to
+    the scan size instead of rescaling the whole frame to working size first (marlboro, k 1.875: 5.3 + 5.1 ms per
+    frame -> one small resize); k = 1 (every Phase 1 video) is _region itself."""
+    k = profile.work_scale
+    if k == 1.0:
+        return _region(frame, profile)
+    r0, r1 = profile.region
+    q = profile.scale
+    h = (r1 - r0) // q * q
+    w = int(round(frame.shape[1] * k)) // q * q
+    a, b = int(r0 / k), min(frame.shape[0], int(np.ceil((r0 + h) / k)))
+    crop = cv2.resize(frame[a:b, :min(frame.shape[1], int(np.ceil(w / k)))], (w // q, h // q),
+                      interpolation=cv2.INTER_AREA)
+    return _scan_mask(crop, profile)
+
+
+def _change(a: tuple[np.ndarray, np.ndarray], b: tuple[np.ndarray, np.ndarray],
+            s: float) -> tuple[np.ndarray, int | None]:
+    """Ink pixels that changed between two scan frames *and* whose grey changed by >= INK_MIN, without the columns of
+    a moving playback cursor; and the cursor's column in `a` (None if none). Re-encoding at keyframes flips mask
+    pixels near the ink threshold by a few grey levels (chauchau: 11-20 digit areas, all removed by this gate); a page
+    turn changes real strokes (smallest summer turn: 7 digit areas after the gate). marlboro's faint 1-px cursor
+    changes a few pixels per column (<= 24 of 75 rows), enough for a false cut every ~30 frames if kept. `s`: scan px."""
+    out = (a[0] ^ b[0]) & (np.abs(a[1] - b[1]) >= layout.INK_MIN)
+    cols, x = _moving_line(a[1] - b[1], s)
+    if cols is not None:
+        out[:, cols] = False
+    return out, x
+
+
+def _moving_line(d: np.ndarray, s: float) -> tuple[np.ndarray | None, int | None]:
+    """Columns (widened by 1) of a thin full-height line that moved between two scan frames, from their grey
+    difference `d` (a - b, ink bright) minus its local mean over CURSOR_BG_S s of columns (marlboro's glowing
+    background brightens or darkens whole stretches of columns at once): columns where >= CURSOR_PART of the rows
+    change by >= CURSOR_GREY one way, at least one of them over >= CURSOR_HEIGHT of the rows, in at most CURSOR_MAX_W_S
+    s of columns (its old and new position; a page turn changes far more). Over a barline or a fret column the line
+    changes only the rest of its column (marlboro 1208: 53 of 75 rows), hence the partial columns. Also the column the
+    line moved to (brighter in `a`), None if only its old position was seen."""
+    h = d.shape[0]
+    f = d.astype(np.float32)
+    ridge = f - cv2.blur(f, (ink.odd(layout.CURSOR_BG_S * s), 1))
+    up_n = np.count_nonzero(ridge >= layout.CURSOR_GREY, axis=0)
+    down_n = np.count_nonzero(ridge <= -layout.CURSOR_GREY, axis=0)
+    up = up_n >= layout.CURSOR_PART * h
+    cols = up | (down_n >= layout.CURSOR_PART * h)
+    n = int(np.count_nonzero(cols))
+    if not n or n > layout.CURSOR_MAX_W_S * s or max(up_n.max(), down_n.max()) < layout.CURSOR_HEIGHT * h:
+        return None, None
+    wide = cols.copy()
+    wide[1:] |= cols[:-1]                       # the line's partly covered neighbour columns
+    wide[:-1] |= cols[1:]
+    x = int(round(float(np.mean(np.nonzero(up)[0])))) if up.any() else None
+    return wide, x
 
 
 def probe(path: Path) -> VideoProfile:
@@ -252,6 +309,12 @@ def _work(frame: np.ndarray, k: float) -> np.ndarray:
     return cv2.resize(frame, (int(round(w * k)), int(round(h * k))), interpolation=method)
 
 
+def _working(frame: np.ndarray, profile: VideoProfile) -> np.ndarray:
+    """A buffered frame at working scale: buffered frames are kept at working size when the video is downscaled and
+    as decoded when it is upscaled (cr-p2 M3: whichever is smaller), so only the latter is rescaled here."""
+    return _work(frame, profile.work_scale) if profile.work_scale > 1.0 else frame
+
+
 def _read_at(cap: cv2.VideoCapture, index: int) -> np.ndarray | None:
     cap.set(cv2.CAP_PROP_POS_FRAMES, index)
     ok, frame = cap.read()
@@ -310,17 +373,18 @@ def scan(path: Path, progress: Callable[[float, str], None], profile: VideoProfi
         profile: From `probe`; probed here when None.
 
     Returns:
-        The TAB pages in order with times, repeat counts and tempo, plus screens and cut frames.
+        The TAB pages in order with times and repeat estimates, plus screens and cut frames; for a tape video
+        (>= TAPE_SLIDES slides, ADR 0007) the pages are its views with their measured shifts and tape offsets.
 
     Raises:
-        VideoError: The video cannot be read, holds no TAB page, or moves sideways (Phase 2).
+        VideoError: The video cannot be read or holds no TAB page.
     """
     if profile is None:
         profile = probe(path)
     started = time.perf_counter()
     cap, _, _, fps, _ = _open(path)
     try:
-        segments, cuts, moving, slides, decoded = _segments(cap, profile.frames, profile, progress)
+        segments, cuts, moving, slides, decoded, shifts = _segments(cap, profile.frames, profile, progress)
     finally:
         cap.release()
     decode = time.perf_counter() - started
@@ -330,7 +394,9 @@ def scan(path: Path, progress: Callable[[float, str], None], profile: VideoProfi
     log.info("Decode: %d frames in %.1f s (%.1f ms/frame)", segments[-1].last + 1, decode,
              1000 * decode / max(1, segments[-1].last + 1))
 
+    speeds = [seg.cursor_speed for seg in segments if seg.cursor_speed is not None]
     pages, screens = _classify(segments, profile)
+    del segments
     cuts = sorted(p.first_frame for p in pages + screens)[1:]
     log.info("Cuts after transitions (%d): %s", len(cuts), " ".join(map(str, cuts)))
     if not pages:
@@ -338,9 +404,12 @@ def scan(path: Path, progress: Callable[[float, str], None], profile: VideoProfi
     lengths = [p.last_frame - p.first_frame + 1 for p in pages]
     interior = lengths[1:-1] or lengths
     median = float(statistics.median(interior))
+    tape = slides >= layout.TAPE_SLIDES
     for i, page in enumerate(pages):
         n = lengths[i]
-        if 0 < i < len(pages) - 1 and n / median >= layout.REPEAT_GAP_RATIO:
+        if tape:                                # views of a tape play once; their lengths say nothing (ADR 0007 §6)
+            pass
+        elif 0 < i < len(pages) - 1 and n / median >= layout.REPEAT_GAP_RATIO:
             page.repeat = round(n / median)     # an estimate; the pipeline decides from the page's beats
             log.info("Page %d (frames %d-%d) is %.1fx the median page length (repeat estimate %d)",
                      i + 1, page.first_frame, page.last_frame, n / median, page.repeat)
@@ -353,9 +422,119 @@ def scan(path: Path, progress: Callable[[float, str], None], profile: VideoProfi
     for sc in screens:
         log.info("Screen: frames %d-%d (%.2f-%.2f s)", sc.first_frame, sc.last_frame, sc.first_frame / fps,
                  (sc.last_frame + 1) / fps)
-    log.info("Video scan: %d pages, %d screens in %.1f s", len(pages), len(screens), time.perf_counter() - started)
+    speed = float(statistics.median(speeds)) if speeds else None
+    if speed is not None:
+        log.info("Moving cursor: %.1f working px/s (median of %d pages)", speed, len(speeds))
+    if tape:
+        slides = _tape_offsets(pages, shifts, profile, speed)
+    log.info("Video scan: %d %s, %d screens in %.1f s", len(pages), "tape views" if tape else "pages", len(screens),
+             time.perf_counter() - started)
     return VideoScan(pages, fps, median, profile, cuts, screens, slides, moving, decode, decoded,
-                     list(profile.notices), Path(path))
+                     list(profile.notices), Path(path), tape=tape, cursor_speed=speed)
+
+
+def _tape_offsets(pages: list[Page], shifts: list[float], profile: VideoProfile,
+                  speed: float | None = None) -> int:
+    """Tape mode (ADR 0007 §2): each view's shift from the previous one, measured on the page ink masks (staff lines
+    removed) within +- TAPE_SHIFT_TOL of the modal slide shift, and its tape offset O_k = sum of the shifts. A pair that
+    does not match there is searched at every shift (marlboro's last slide moves 56 native px: the tape's end reaches
+    the right edge). The shift is confirmed, not only maximised (cr-p2 M1): of the IoU maxima that tie with the best,
+    only those whose bar lines coincide in the overlap remain, and a remaining tie (content repeating every bar) is
+    broken by the cursor's continuity across the slide, else WARNed. A view that matches nowhere (IoU < SLIDE_IOU) is
+    placed right after the previous one on the tape, with a WARNING.
+
+    Returns:
+        The number of views that continue the previous view by a slide (VideoScan.slides in tape mode).
+    """
+    modal = float(statistics.median(shifts))
+    lo, hi = int(modal * (1 - layout.TAPE_SHIFT_TOL)), int(np.ceil(modal * (1 + layout.TAPE_SHIFT_TOL)))
+    log.info("Tape mode: %d slides seen, modal shift %.0f working px (%.0f native); shifts measured in %d-%d",
+             len(shifts), modal, modal / profile.work_scale, lo, hi)
+    r0, r1 = profile.region                     # working rows
+    slides = 0
+    marks = _notation(pages[0].ink[r0:r1], profile.s)
+    for prev, page in zip(pages, pages[1:]):
+        before, marks = marks, _notation(page.ink[r0:r1], profile.s)
+        w = marks.shape[1]
+        cands = _shift_candidates(before, marks, lo, hi, profile.s)
+        where = "the modal range"
+        if not cands or cands[0][1] < layout.SLIDE_IOU:
+            cands = _shift_candidates(before, marks, 0, int((1 - layout.SLIDE_MIN_SHIFT_W) * w), profile.s)
+            where = "a search over all shifts"
+        if cands and cands[0][1] >= layout.SLIDE_IOU:
+            confirmed = [c for c in cands if _barlines_agree(prev, page, c[0], profile.s)] or cands
+            shift = _choose_shift(confirmed, prev, page, speed, profile.s)
+            iou = dict(cands)[shift]
+            slides += 1
+            page.shift = float(shift)
+            log.info("View %d (frames %d-%d): shift %d working px (%.1f native), IoU %.2f, from %s", page.index + 1,
+                     page.first_frame, page.last_frame, shift, shift / profile.work_scale, iou, where)
+        else:
+            shift, iou = cands[0] if cands else (0, 0.0)
+            page.shift = float(w)
+            log.warning("[page] View %d (frames %d-%d, %.2f s) does not continue view %d by a slide (best IoU %.2f at "
+                        "%d px); placed after it on the tape", page.index + 1, page.first_frame, page.last_frame,
+                        page.t0, page.index, iou, shift)
+        page.offset = prev.offset + page.shift
+    return slides
+
+
+def _shift_candidates(a: np.ndarray, b: np.ndarray, lo: int, hi: int, s: float) -> list[tuple[int, float]]:
+    """(shift, IoU) of the local IoU maxima in lo..hi that tie with the best (within TAPE_SHIFT_TIE), at least 1 s
+    apart, best first: one entry unless the content repeats (cr-p2 M1: a riff every bar ties at every bar pitch)."""
+    w = a.shape[1]
+    ds = list(range(max(0, lo), min(hi, w - 1) + 1))
+    if not ds:
+        return []
+    curve = []
+    for d in ds:
+        union = np.count_nonzero(a[:, d:] | b[:, :w - d])
+        curve.append(np.count_nonzero(a[:, d:] & b[:, :w - d]) / union if union else 0.0)
+    best = max(curve)
+    peaks = [(ds[i], curve[i]) for i in range(len(ds)) if curve[i] >= best - layout.TAPE_SHIFT_TIE
+             and (i == 0 or curve[i] >= curve[i - 1]) and (i + 1 == len(ds) or curve[i] >= curve[i + 1])]
+    out: list[tuple[int, float]] = []
+    for d, v in sorted(peaks, key=lambda c: (-c[1], c[0])):
+        if all(abs(d - e) >= s for e, _ in out):
+            out.append((d, float(v)))
+    return out
+
+
+def _barlines_agree(prev: Page, page: Page, d: int, s: float) -> bool:
+    """The bar lines of `prev` inside the overlap fall on bar lines of `page` when shifted by d (within TAPE_DUP_S);
+    true when the overlap holds none."""
+    if not prev.systems or not page.systems:
+        return True
+    mine = [(a + b) / 2 - d for a, b in prev.systems[0].barlines if (a + b) / 2 >= d]
+    theirs = [(a + b) / 2 for a, b in page.systems[0].barlines]
+    return all(any(abs(x - y) <= layout.TAPE_DUP_S * s for y in theirs) for x in mine)
+
+
+def _choose_shift(cands: list[tuple[int, float]], prev, page, speed: float | None, s: float) -> int:
+    """The shift among tied candidates: the one that keeps the cursor continuous across the slide (its tape x at the
+    start of `page` = at the end of `prev` + speed x the time between), within half the candidates' spacing; else the
+    best IoU with a [page] WARNING naming the candidates (lead: never guess silently)."""
+    if len(cands) == 1:
+        return cands[0][0]
+    if speed is not None and prev.cursor is not None and page.cursor is not None:
+        (t_last, x_last), (t_first, x_first) = prev.cursor[1], page.cursor[0]
+        want = x_last + speed * (t_first - t_last) - x_first
+        ranked = sorted(cands, key=lambda c: abs(c[0] - want))
+        spacing = min(abs(a[0] - b[0]) for a in cands for b in cands if a is not b)
+        if abs(ranked[0][0] - want) <= spacing / 2:
+            log.info("View %d: shift %d px chosen of %s by the cursor's continuity (expected %.0f)", page.index + 1,
+                     ranked[0][0], [d for d, _ in cands], want)
+            return ranked[0][0]
+    log.warning("[page] View %d (frames %d-%d, %.2f s): slide %d: shift ambiguous by about one bar (%s px tie); %d "
+                "px used", page.index + 1, page.first_frame, page.last_frame, page.t0, page.index,
+                " or ".join(str(d) for d, _ in cands), cands[0][0])
+    return cands[0][0]
+
+
+def _notation(mask: np.ndarray, s: float) -> np.ndarray:
+    """Ink without staff lines (they match at every shift): horizontal runs >= 0.8 s are removed."""
+    u = mask.astype(np.uint8)
+    return (u > 0) & (cv2.morphologyEx(u, cv2.MORPH_OPEN, np.ones((1, ink.odd(0.8 * s)), np.uint8)) == 0)
 
 
 @dataclass
@@ -371,10 +550,14 @@ class _Segment:
     late_image: np.ndarray | None = None
     animated: bool = False       # cut-size changes in the frames just before this segment's cut (slide motion)
     tab_seen: bool = False       # some part of the segment showed a TAB system (WARNING if it ends as a screen)
+    cursor_speed: float | None = None   # working px/s of a moving cursor (_PageBuffer.speed)
+    cursor: tuple[tuple[float, float], tuple[float, float]] | None = None   # _PageBuffer.sightings
 
 
 class _PageBuffer:
-    """Frames of the segment being decoded: packed masks of all, images of every few, cursor track."""
+    """Frames of the segment being decoded: packed masks of all, images of every few (at the smaller of decoded and
+    working size: as decoded for an upscaled video - marlboro's x1.88 frames are 3.5x larger -, at working size for a
+    downscaled one), cursor track."""
     IMAGE_STEP = 8
     MAX_IMAGES = 16              # long pages keep every 16th, 32nd, ... frame instead (memory)
 
@@ -387,6 +570,8 @@ class _PageBuffer:
         self.step = self.IMAGE_STEP
         self.cursor_x: int | None = None
         self.cursor_steps = 0
+        self.track: list[tuple[int, int]] = []   # (frame offset, x) of the first and the latest cursor sighting
+        self.counts: list[int] = []               # staff-region ink pixels per frame (fade test of cursor pages)
 
     def add(self, frame: np.ndarray, region: np.ndarray, cursor_x: int | None) -> None:
         if self.n % self.step == 0:
@@ -395,20 +580,70 @@ class _PageBuffer:
                 self.step *= 2
                 self.images = {k: v for k, v in self.images.items() if k % self.step == 0}
         self.region.append(np.packbits(region))
+        self.counts.append(int(np.count_nonzero(region)))
         if cursor_x is not None:
             if self.cursor_x is not None and cursor_x > self.cursor_x:
                 self.cursor_steps += 1
             self.cursor_x = cursor_x
+            self.track = self.track[:1] + [(self.n, cursor_x)]
         self.n += 1
 
+    def _span(self) -> tuple[int, int]:
+        """Frame offsets [lo, hi) the page is sampled from: all frames; on a page with a moving cursor only the first to
+        the last frame whose staff-region ink is >= CURSOR_FADE_KEEP of the page's 90th percentile (marlboro's last
+        view fades to black over its second half; its spread samples lost 99 % of the staff)."""
+        if self.cursor_steps < layout.CURSOR_STEPS:
+            return 0, self.n
+        counts = np.asarray(self.counts)
+        kept = np.flatnonzero(counts >= layout.CURSOR_FADE_KEEP * np.percentile(counts, 90))
+        return int(kept[0]), int(kept[-1]) + 1
+
+    def _picks(self, profile: VideoProfile, lo: int, hi: int) -> list[int]:
+        """Frame offsets in [lo, hi) whose masks are ANDed: PAGE_SAMPLE_POS; on a page with a moving cursor they are
+        spread to max(CURSOR_SAMPLE_GAP of the page, CURSOR_SAMPLE_S) apart, so the cursor is elsewhere in each (ADR
+        0007 §5)."""
+        n = hi - lo
+        if self.cursor_steps < layout.CURSOR_STEPS:
+            return sorted({lo + min(n - 1, int(f * n)) for f in layout.PAGE_SAMPLE_POS})
+        gap = max(layout.CURSOR_SAMPLE_GAP * n, layout.CURSOR_SAMPLE_S * profile.fps)
+        mid = lo + layout.PAGE_SAMPLE_POS[len(layout.PAGE_SAMPLE_POS) // 2] * n
+        return sorted({min(hi - 1, max(lo, int(round(mid + j * gap)))) for j in (-1, 0, 1)})
+
+    def sightings(self, profile: VideoProfile) -> tuple[tuple[float, float], tuple[float, float]] | None:
+        """First and latest cursor sighting as (time s, working x), None without a moving cursor."""
+        if self.speed(profile) is None:
+            return None
+        (n0, x0), (n1, x1) = self.track
+        return (((self.first + n0) / profile.fps, x0 * profile.scale),
+                ((self.first + n1) / profile.fps, x1 * profile.scale))
+
+    def speed(self, profile: VideoProfile) -> float | None:
+        """The cursor's speed in working px/s (first to latest sighting), None without a moving cursor."""
+        if self.cursor_steps < layout.CURSOR_STEPS or len(self.track) < 2 or self.track[1][0] <= self.track[0][0]:
+            return None
+        (n0, x0), (n1, x1) = self.track
+        return (x1 - x0) * profile.scale / (n1 - n0) * profile.fps
+
     def close(self, region_shape: tuple[int, int], profile: VideoProfile) -> _Segment:
-        picks = sorted({min(self.n - 1, int(f * self.n)) for f in layout.PAGE_SAMPLE_POS})
+        lo, hi = self._span()
+        picks = self._picks(profile, lo, hi)
         region = np.ones(region_shape, bool)
         for k in picks:
             region &= _unpack(self.region[k], region_shape)
-        mid = min(self.n - 1, int(layout.PAGE_SAMPLE_POS[len(layout.PAGE_SAMPLE_POS) // 2] * self.n))
-        image = self.images[min(self.images, key=lambda k: abs(k - mid))]
+        mid = lo + min(hi - lo - 1, int(layout.PAGE_SAMPLE_POS[len(layout.PAGE_SAMPLE_POS) // 2] * (hi - lo)))
+        mid_key = min(self.images, key=lambda k: abs(k - mid))
+        image = _working(self.images[mid_key], profile)
         keys = sorted({min(self.images, key=lambda k, p=p: abs(k - p)) for p in picks})
+        frames = None
+        if self.cursor_steps >= layout.CURSOR_STEPS and len(keys) > 1:
+            # a page with a moving cursor: its image (read for staff and text) is the per-pixel median of the AND
+            # samples (>= 1 s apart: the cursor is elsewhere in each) - the static notation stays at its brightness,
+            # the cursor crossing a mark goes (qa-glyph F-P24g: marlboro bar 62's open box merged with the cursor on
+            # the middle frame; a minimum thinned marlboro's 4/4 below the reader's confidence)
+            frames = [_working(self.images[k], profile) for k in keys]
+            if len(frames) == 3:                # median of three in uint8 (np.median holds float64 copies)
+                a, b, c = frames
+                image = np.maximum(np.minimum(a, b), np.minimum(np.maximum(a, b), c))
         # Everything later stages read is computed now, so a closed segment keeps one frame and two full-size masks
         # instead of its sample frames (summer 65 pages peaked at 884 MiB, qa-staff).
         systems = staff.find_systems(image, profile.polarity)
@@ -419,12 +654,13 @@ class _PageBuffer:
             systems = []                        # a transition, unless it merges into a page (finish)
         ink_and = None
         if systems:
-            samples = [self.images[k] for k in keys]
+            samples = frames or [image if k == mid_key else _working(self.images[k], profile) for k in keys]
             ink_and = _page_ink(samples, systems, self.first, self.first + self.n - 1, profile)
         change = _text_change(self.images, self.n, profile)
         return _Segment(self.first, self.first + self.n - 1, image, region, systems, ink_and,
                         self.cursor_steps, None if change is None else self.first + change,
-                        None if change is None else self.images[change], self.animated, tab_seen)
+                        None if change is None else _working(self.images[change], profile), self.animated,
+                        tab_seen, self.speed(profile), self.sightings(profile))
 
 
 def _bands(frame: np.ndarray, profile: VideoProfile) -> tuple[np.ndarray, np.ndarray]:
@@ -443,13 +679,13 @@ def _bands(frame: np.ndarray, profile: VideoProfile) -> tuple[np.ndarray, np.nda
 def _text_change(images: dict[int, np.ndarray], n: int, profile: VideoProfile) -> int | None:
     """Offset (a stored frame) from which the text bands differ from the page's first third by >= TEXT_CHANGE_GLYPHS
     digit areas (grey-gated) and keep differing; None if the last third does not differ (ADR 0003 §10).
-    Resolution: the stored-frame step (8 frames on pages up to 128 frames)."""
+    Resolution: the stored-frame step (8 frames on pages up to 128 frames). `images` as buffered (see _working)."""
     keys = sorted(images)
     first = [k for k in keys if k < n / 3]
     last = [k for k in keys if k >= 2 * n / 3]
     if not first or not last:
         return None
-    bands = {k: _bands(images[k], profile) for k in keys}
+    bands = {k: _bands(_working(images[k], profile), profile) for k in keys}
     base = np.logical_and.reduce([bands[k][0] for k in first])
     grey = bands[first[len(first) // 2]][1]
     limit = layout.TEXT_CHANGE_GLYPHS * profile.glyph_area
@@ -475,16 +711,14 @@ def _unpack(packed: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     return np.unpackbits(packed, count=shape[0] * shape[1]).reshape(shape).astype(bool)
 
 
-def _segments(cap: cv2.VideoCapture, total: int, profile: VideoProfile,
-              progress: Callable[[float, str], None]) -> tuple[list[_Segment], list[int], bool, int, int]:
-    """Single decoding pass: cut candidates (change >= CUT_GLYPHS digit areas that persists PERSIST_S), merge of
-    near-identical neighbours, slide/cursor refusal as soon as it is evident.
+def _segments(cap: cv2.VideoCapture, total: int, profile: VideoProfile, progress: Callable[[float, str], None]
+              ) -> tuple[list[_Segment], list[int], bool, int, int, list[float]]:
+    """Single decoding pass: cut candidates (change >= CUT_GLYPHS digit areas that persists PERSIST_S; a moving
+    cursor's columns do not count), merge of near-identical neighbours, slides.
 
     Returns:
-        Segments in time order, cut frames, whether a moving line was seen, slides seen (< SLIDES_MAX), frames decoded.
-
-    Raises:
-        VideoError: SLIDES_MAX slides or a moving cursor line (sideways video).
+        Segments in time order, cut frames, whether a moving line was seen, slides seen, frames decoded, and the
+        coarse shift of each slide (working px).
     """
     k = max(3, int(round(layout.PERSIST_S * profile.fps)))
     cut_min = layout.CUT_GLYPHS * profile.glyph_area
@@ -497,6 +731,8 @@ def _segments(cap: cv2.VideoCapture, total: int, profile: VideoProfile,
     shape: tuple[int, int] | None = None   # scan mask shape
     prev = None
     slides = 0
+    shifts: list[float] = []
+    s_scan = profile.s / profile.scale
     idx = 0
 
     def finish(seg: _Segment) -> None:
@@ -520,21 +756,21 @@ def _segments(cap: cv2.VideoCapture, total: int, profile: VideoProfile,
                         ink_and = _page_ink([keep.image], systems, last.first, seg.last, profile)
                 segments[-1] = _Segment(last.first, seg.last, keep.image, keep.region, systems,
                                         ink_and, max(last.cursor_steps, seg.cursor_steps), keep.text_change,
-                                        keep.late_image, last.animated, last.tab_seen or seg.tab_seen)
+                                        keep.late_image, last.animated, last.tab_seen or seg.tab_seen,
+                                        keep.cursor_speed, keep.cursor)
                 return
-            shift = _slide_shift(last.region, seg.region, profile.s / profile.scale)
+            shift = _slide_shift(last.region, seg.region, s_scan)
             if shift is not None and not seg.animated and _bar_aligned(shift * profile.scale, last.systems, profile):
                 log.debug("Frames %d-%d repeat bars of the previous page shifted by a barline distance: not a slide",
                           seg.first, seg.last)
             elif shift is not None:
                 slides += 1
-                log.info("Frames %d-%d: slide of the previous page (%d so far)", seg.first, seg.last, slides)
-                if slides >= layout.SLIDES_MAX:
-                    raise VideoError(SIDEWAYS)
+                shifts.append(shift * profile.scale)
+                log.info("Frames %d-%d: slide of the previous page by ~%d working px (%d so far)", seg.first, seg.last,
+                         shift * profile.scale, slides)
         if seg.cursor_steps >= layout.CURSOR_STEPS:
             log.info("Frames %d-%d: a full-height line moves %d times (playback cursor)", seg.first, seg.last,
                      seg.cursor_steps)
-            raise VideoError(SIDEWAYS)
         segments.append(seg)
 
     def settle(item: tuple[int, np.ndarray, tuple[np.ndarray, np.ndarray], int, int | None],
@@ -542,7 +778,7 @@ def _segments(cap: cv2.VideoCapture, total: int, profile: VideoProfile,
         nonlocal page
         i, frame, region, diff, cursor_x = item
         if diff >= cut_min and later is not None:
-            drift = int(np.count_nonzero(_change(region, later)))
+            drift = int(np.count_nonzero(_change(region, later, s_scan)[0]))
             if drift < layout.CUT_STABLE_RATIO * diff:
                 cuts.append(i)
                 finish(page.close(shape, profile))
@@ -558,17 +794,16 @@ def _segments(cap: cv2.VideoCapture, total: int, profile: VideoProfile,
         ok, frame = cap.read()
         if not ok:
             break
-        frame = _work(frame, profile.work_scale)
-        region = _region(frame, profile)
+        if profile.work_scale < 1.0:            # buffered at the smaller of decoded and working size (cr-p2 M3)
+            frame = _work(frame, profile.work_scale)
+            region = _region(frame, profile)
+        else:
+            region = _scan_region(frame, profile)
         shape = region[0].shape
         diff, cursor_x = 0, None
         if prev is not None:
-            xor = _change(region, prev)
+            xor, cursor_x = _change(region, prev, s_scan)
             diff = int(np.count_nonzero(xor))
-            cols = xor.sum(axis=0)
-            x = int(np.argmax(cols))
-            if cols[x] >= layout.CURSOR_HEIGHT * region[0].shape[0]:
-                cursor_x = x
         prev = region
         recent.append((idx, frame, region, diff, cursor_x))
         if len(recent) > k:
@@ -582,7 +817,7 @@ def _segments(cap: cv2.VideoCapture, total: int, profile: VideoProfile,
         finish(page.close(shape, profile))
     if total and idx < total - 1:
         log.warning("[page] Decoded %d of %d reported frames", idx, total)
-    return segments, cuts, any(s.cursor_steps >= layout.CURSOR_STEPS for s in segments), slides, idx
+    return segments, cuts, any(s.cursor_steps >= layout.CURSOR_STEPS for s in segments), slides, idx, shifts
 
 
 def _bar_aligned(shift: float, systems: list[staff.System], profile: VideoProfile) -> bool:
@@ -656,7 +891,7 @@ def _classify(segments: list[_Segment], profile: VideoProfile) -> tuple[list[Pag
         t0 = starts.get(seg.first, seg.first / fps)
         t1 = starts.get(kept[n + 1].first, (seg.last + 1) / fps) if n + 1 < len(kept) else (seg.last + 1) / fps
         pages.append(Page(len(pages), seg.first, seg.last, t0, t1, 1, seg.image, seg.ink, seg.systems,
-                          seg.text_change, seg.late_image))
+                          seg.text_change, seg.late_image, cursor=seg.cursor))
         if seg.text_change is not None:
             log.info("Page %d: text above/below the staff changes from frame %d (%.2f s)", len(pages),
                      seg.text_change, seg.text_change / fps)

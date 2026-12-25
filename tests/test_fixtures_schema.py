@@ -22,7 +22,8 @@ def load(path: Path) -> dict:
 
 
 def test_five_fixtures_present() -> None:
-    assert [f.stem for f in FILES] == ["chauchau", "dream", "interstellar", "mishiranu", "summer"]
+    """The five Phase 1 fixtures, plus marlboro's (Phase 2, tape video: qa-glyph's P2-5 ground truth)."""
+    assert [f.stem for f in FILES] == ["chauchau", "dream", "interstellar", "marlboro", "mishiranu", "summer"]
 
 
 @pytest.mark.parametrize("path", FILES, ids=lambda p: p.stem)

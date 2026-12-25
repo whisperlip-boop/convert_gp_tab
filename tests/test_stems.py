@@ -804,3 +804,104 @@ def test_event_marks_take_each_bars_own_length() -> None:
     got = stems.event_marks([_bar(_ev(100, True)), _bar(_ev(900, True)), _bar(_ev(1700, True))], marks, 30.0,
                             [12, 24, 16], True)
     assert [(bar[0].value, bar[0].dots) for bar in got] == [(2, 1), (1, 1), (1, 0)]
+
+
+@pytest.mark.parametrize("size_s, dots", [(0.14, 1), (0.33, 1), (0.6, 0)])
+def test_dot_beside_a_stem_tip(size_s: float, dots: int) -> None:
+    """P2-4 (marlboro, light ink on a glow, upscaled x1.875): its augmentation dots measure 0.31-0.34 s (10-11 px at
+    s 32): a filled disc up to DOT_DISC_MAX_S is a dot; summer's 0.14 s. A blob of half a staff space is no dot."""
+    s, x, tip = 32.0, 100, 200
+    marks = np.zeros((300, 200), bool)
+    marks[140:tip + 1, x - 2:x + 3] = True                                   # the stem, 5 px wide
+    d = int(round(size_s * s))
+    cv2.circle(marks.view(np.uint8), (x + 14, tip - d // 2), d // 2, 1, -1)
+    assert stems._dots(marks, x, 5, tip, s) == dots
+
+
+MARLBORO_VIDEO = ROOT / "sample_data" / "tuki. - マルボロ.mp4"
+
+
+@pytest.mark.skipif(not MARLBORO_VIDEO.exists(), reason="marlboro video not found")
+def test_short_stem_without_a_fret_above_is_a_stem_only_tie() -> None:
+    """marlboro bar 25 (view 8, frames 4378-4498, qa-glyph's fixture): after the tied 3/1/1/3 column a short stem
+    stands under an empty column - a stem-only tie of a half note, not a note head without a fret."""
+    from gp8tab import ink, staff, video
+    cap = cv2.VideoCapture(str(MARLBORO_VIDEO))
+    frames = []
+    try:
+        for n in (4378, 4438, 4498):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, n)
+            ok, frame = cap.read()
+            assert ok
+            frames.append(video._work(frame, 1.875))
+    finally:
+        cap.release()
+    sy = staff.find_systems(frames[1], "light")[0]
+    mask = np.logical_and.reduce([ink.ink_mask(f, "light", sy.s) for f in frames])
+    got = {round(st.x): (st.short, st.head, st.value) for st in stems.read_marks(mask, sy).stems if 1600 < st.x < 2000}
+    assert got.get(1944) == (True, "none", 2), got
+
+
+def test_large_blob_is_a_dot_only_as_a_filled_disc_beside_thick_stems() -> None:
+    """Above DOT_SIZE_S (0.3 s) a blob is a dot only as a filled disc and only where the system's stems are thick
+    (DOT_STEM_W x their median width: marlboro's 5-px stems and 10-11-px glowing dots). Thin-stem videos (summer,
+    chauchau: 1-3 px) keep the 0.3 s limit exactly (cr-p2: chauchau bars 16/56 hold such blobs); an L-shaped piece of
+    a beam or flag is no dot anywhere."""
+    s, x, tip = 21.0, 100, 200
+    disc = np.zeros((300, 200), bool)
+    disc[150:tip + 1, x - 1:x + 1] = True
+    cv2.circle(disc.view(np.uint8), (x + 9, tip - 4), 3, 1, -1)               # a 7-px disc = 0.33 s
+    assert stems._dots(disc, x, 2, tip, s, stem_w=2) == 0                      # thin stems: no
+    assert stems._dots(disc, x, 2, tip, s, stem_w=3.5) == 1                    # thick stems (7.5 px allowed): yes
+    marks = np.zeros((300, 200), bool)
+    marks[150:tip + 1, x - 1:x + 1] = True
+    marks[tip - 7:tip, x + 4:x + 6] = True                                    # an L: 7 px tall, 7 px wide ...
+    marks[tip - 2:tip, x + 4:x + 11] = True                                   # ... filling 0.43 of its box
+    assert stems._dots(marks, x, 2, tip, s, stem_w=3.5) == 0
+
+
+def test_no_stem_whole_beside_other_events_is_low_confidence() -> None:
+    """Lead (F-P24c, marlboro bar 25/58): 'no stem = whole' contradicts a bar holding other marked events, so that
+    reading is a low-confidence mark the resolver may correct (its WARNING stays); alone in its bar it is fixed."""
+    s = 30.0
+    marks = stems.Marks("below", [_mark_stem(100, beams=1)], [])
+    got = stems.event_marks([_bar(_ev(100), _ev(400)), _bar(_ev(900))], marks, s, 16, False)
+    crowded, alone = got[0][1], got[1][0]
+    assert crowded.value == 1 and crowded.confidence < 1.0 and not crowded.fixed and crowded.warnings
+    assert alone.value == 1 and alone.confidence == 1.0 and alone.fixed
+
+
+def test_stem_width_is_its_median_row_width() -> None:
+    """F-P24d (marlboro bar 47): a 5-px stem whose flag start widens its box to 11 px (> STEM_MAX_W_S) is still a
+    stem - its width is the median width of its rows; a 12-px wide bar of ink is not."""
+    s = 32.0
+    ys = [100 + s * k for k in range(6)]
+    sy = staff.System(ys, s, 0, 1000, [(0, 1000)], None, [], [1])
+    mask = np.zeros((400, 1000), bool)
+    for y in ys:
+        mask[int(y), :] = True
+    for x in (200, 400, 600):                                  # three plain 5-px stems from 0.6 s to 2.5 s below
+        mask[280:340, x:x + 5] = True
+    mask[280:340, 800:805] = True                              # the flagged one: its flag start widens the box
+    mask[318:340, 805:811] = True
+    mask[280:340, 900:912] = True                              # a 12-px wide vertical bar: no stem
+    xs = sorted(round(st.x) for st in stems.read_marks(mask, sy).stems)
+    assert 802 in xs and all(abs(x - 905) > 3 for x in xs), xs
+
+
+def test_dot_beside_a_stem_widened_by_its_beam() -> None:
+    """Bar 49 (marlboro view 16): a 5-px stem whose beam start widens its box keeps its 11-px dot (a dotted 8th):
+    the dot allowance uses the stem's own (median row) width, not the core columns' narrower span."""
+    s = 32.0
+    ys = [100 + s * k for k in range(6)]
+    sy = staff.System(ys, s, 0, 1000, [(0, 1000)], None, [], [1])
+    mask = np.zeros((400, 1000), bool)
+    for y in ys:
+        mask[int(y), :] = True
+    for x in (200, 400, 600):
+        mask[280:340, x:x + 5] = True
+    mask[280:340, 800:805] = True                              # the dotted chord's stem ...
+    mask[322:340, 805:809] = True                              # ... its beam start widens the box
+    cv2.circle(mask.view(np.uint8), (816, 330), 5, 1, -1)      # an 11-px dot 14 px right of the stem centre
+    got = {round(st.x): st.dots for st in stems.read_marks(mask, sy).stems}
+    assert [d for x, d in got.items() if 798 <= x <= 808] == [1], got

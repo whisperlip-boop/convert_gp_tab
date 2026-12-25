@@ -242,7 +242,7 @@ def to_bars(raw: RawBar, meter: tuple[int, int], u: float | None, bar_no: int, a
         (neighbour, " (as the bar before)") if neighbour in COMPOUND else None
     plan = _resolve(raw, bar_len, bar_len * span, u, pads, span, grid if grid is not None else u, free, prefer,
                     meter if held else None)
-    if held and span == 1 and plan.meter and plan.meter != meter:
+    if held and span == 1 and plan.meter and plan.meter != meter and plan.source != "marks":
         note = "; ".join(t for t in (f"meter change to {plan.meter[0]}/{plan.meter[1]} without a time signature? "
                                      f"({meter[0]}/{meter[1]} read earlier)", note) if t)
     raw.span = span
@@ -285,6 +285,14 @@ def _resolve(raw: RawBar, bar_len: int, total: int, u: float | None, pads: tuple
         s = sum(printed)
         if s == total:
             return _Plan(printed, "marks")
+        if held is not None and span == 1 and s > total and s in PLAIN and all(e.mark.confidence >= 1.0
+                                                                                for e in events):
+            # lead ruling F-P24a: under a read time signature, confident marks summing to MORE than it in another
+            # plain meter make one irregular bar with its own length (a shortfall keeps the rest rule below); the
+            # held meter is the pipeline's (3 such bars in a row change it)
+            own = PLAIN[s]
+            return _Plan(printed, "marks", f"marks sum to {s}/32 != {total}/32: irregular bar written as "
+                         f"{own[0]}/{own[1]} ({held[0]}/{held[1]} held)", meter=own)
         if unit is not None:
             limit = _cost(xs, printed, unit, tail) + layout.SPACING_TOL * unit * 2 * len(xs)
             edited = _edits(events, printed, total, xs, unit, tail, limit)

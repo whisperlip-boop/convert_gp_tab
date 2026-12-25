@@ -19,7 +19,6 @@ needs_summer = pytest.mark.skipif(not VIDEO.exists(), reason="in-scope video not
 VIDEOS = {key: ROOT / fx["video"] if (fx := load_fixture(key)) else ROOT / f"{key}.mp4"
           for key in ("summer", "mishiranu", "dream", "chauchau", "interstellar")}     # a missing one skips
 XMAS = next(iter(sorted(ROOT.glob("*back number*.mp4"))), ROOT / "xmas.mp4")
-MARLBORO = ROOT / "sample_data" / "tuki. - マルボロ.mp4"
 EXE = ROOT / "dist" / "gp8tab.exe"
 
 
@@ -133,11 +132,10 @@ def test_headless_converts_every_video(key: str, tmp_path: Path) -> None:
         assert meters_filled(ET.fromstring(z.read("Content/score.gpif")))
 
 
-@pytest.mark.parametrize("video, message", [(XMAS, "No TAB staff found in this video."),
-                                            (MARLBORO, "This video moves the TAB sideways instead of turning pages")])
+@pytest.mark.parametrize("video, message", [(XMAS, "No TAB staff found in this video.")])
 def test_out_of_scope_videos_are_refused(video: Path, message: str, tmp_path: Path) -> None:
-    """WP9: only short TAB excerpts (refused as no staff), a sideways tape video (Phase 2): English message, exit 1, no
-    .gp written."""
+    """WP9: only short TAB excerpts (refused as no staff): English message, exit 1, no .gp written. The sideways tape
+    video (marlboro) converts since Phase 2 (ADR 0007; its E2E is P2-5's)."""
     if not video.exists():
         pytest.skip(f"video not found: {video}")
     out = tmp_path / "refused.gp"

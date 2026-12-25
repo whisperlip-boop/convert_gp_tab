@@ -51,6 +51,9 @@ distributed.
   (estimated, and reported).
 - Chord names above the TAB and pick-stroke marks (down / up).
 - Time signatures printed on the TAB, tempo and capo written in the video's text, page repeats shown by the video.
+- Videos that scroll the TAB sideways (a "tape" with a playback cursor): each still view is read, and the bars are
+  joined by their positions on the tape (tape mode). A bar seen whole in two views is read twice and the readings are
+  compared. Without a typed or printed tempo, the tempo is estimated from the cursor's speed (reported).
 - Notes drawn inside a ring (long notes) by the ring rules.
 
 ## What is not converted
@@ -60,8 +63,10 @@ distributed.
 - Lyrics, dynamics, fermatas, swing or triplet feel, tuplets (warned), multiple voices (merged).
 - Tunings other than standard (a tuning text is reported; standard tuning is written), tempo or capo changes
   within a song (warned), coloured highlights, more than one track.
-- Videos that scroll the TAB sideways instead of turning pages, and videos with only short TAB excerpts, are refused
-  with a message. Staves filmed at an angle (camera footage of paper) are not supported.
+- Videos with only short TAB excerpts are refused with a message. Staves filmed at an angle (camera footage of
+  paper) are not supported.
+- In videos that scroll the TAB sideways: technique letters (H, P), accents and arrows above the TAB are reported
+  once for the whole video, not converted. Letters under the TAB such as T/B (top/bottom strings) are not read.
 
 ## Known limitations
 
