@@ -51,17 +51,17 @@ distributed.
 - Note durations from the rhythm marks under or over the TAB (stems, beams, flags, dots, rests, strum slashes);
   without them, from a standard (5-line) staff above the TAB when there is one, else from the spacing of the notes
   (estimated, and reported).
-- Chord names above the TAB and pick-stroke marks (down / up); a strum arrow drawn in the TAB beside a chord
-  (written as a brush stroke; an unclear one is listed to check). The arrow was checked on one downward arrow in
-  one video; upward arrows are tested only on synthetic images.
+- Chord names above the TAB (or above the standard staff over it) and pick-stroke marks (down / up); a strum arrow
+  drawn in the TAB beside a chord (written as a brush stroke; an unclear one is listed to check). The arrow was
+  checked on one downward arrow in one video; upward arrows are tested only on synthetic images.
 - Time signatures printed on the TAB, tempo and capo written in the video's text, page repeats shown by the video.
 - Videos that scroll the TAB sideways (a "tape" with a playback cursor): each still view is read, and the bars are
   joined by their positions on the tape (tape mode). A bar seen whole in two views is read twice and the readings are
   compared. Without a typed or printed tempo, the tempo is estimated from the cursor's speed (reported).
 - Notes drawn inside a ring (long notes) by the ring rules.
 - A slide into a note ('/' before the fret), hammer-ons and pull-offs marked with H or P over an arc (not in tape
-  mode), fermatas over and hairpins under the TAB. Checked on one video (slides from below, pull-offs, crescendos,
-  one fermata on a bar's first beat); slides from above, hammer-ons and decrescendos are tested only on synthetic
+  mode), fermatas over and hairpins under the TAB. Checked on two videos (slides from below, pull-offs, crescendos,
+  fermatas on first and later beats); slides from above, hammer-ons and decrescendos are tested only on synthetic
   images. A hairpin continued onto the next system, or a hammer-on / pull-off the rhythm cannot keep as a pair, is
   listed to check, not converted.
 

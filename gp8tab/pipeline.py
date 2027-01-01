@@ -1153,7 +1153,9 @@ def _attach_chords(page: video.Page, per: list[list[recognize.RawBar]], chords: 
                 continue
             xs = sorted(e.x for e in bar.events)
             if xs:
-                c.at = next((x for x in xs if x >= c.x - layout.CHORD_LEAD_S * sy.s), xs[-1])
+                # from its x, or its left edge when read over a 5-line staff (annotations: left-aligned names)
+                edge = c.x if c.left is None else c.left
+                c.at = next((x for x in xs if x >= edge - layout.CHORD_LEAD_S * sy.s), xs[-1])
                 first = taken.get(c.at)
                 if first is not None and first.text != c.text:
                     log.warning("%s: [text] two chords on one beat (%s at x=%.0f, %s at x=%.0f); keeping %s, %s not "

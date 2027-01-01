@@ -250,6 +250,8 @@ TEXT_DOT_GAP_S = 0.3            # ... when at most this far apart vertically
 TEXT_Y_OVERLAP = 0.5            # boxes overlapping this much of the shorter one in y are on one text line
 TEXT_WORD_GAP = 0.4             # a gap of this x the line's median character height separates words
 CHORD_BAND_S = 6.0              # chord names lie within this above the top TAB line (§4.5)
+NAMES_LINE_ASPECT = 8.0         # over a 5-line staff, a band component this x wider than tall is a line (volta
+                                # bracket, slur), never a character (a whole touching chord name is <= 6 x)
 CHAR_H_S = (0.5, 1.8)           # chord-name characters: component height range (dream's clipped bold italic: 1.1-1.3 s)
 STROKE_H_S = (0.6, 1.6)         # pick-stroke marks: component height (ADR 0005 §6) ...
 STROKE_ABOVE_S = 3.0            # ... centred within this above the top TAB line (mishiranu 0.96-2.4 s, marlboro 2.6) ...
@@ -274,6 +276,8 @@ TIME_SIG_MIN_ASPECT = 0.35      # ... each at least this x as wide as tall (stem
 TIME_SIG_CUT = 0.2              # two touching time-signature digits are cut within this x the height of the middle
 META_NUMBER_REACH = 8           # capo/tempo: the number is within this many characters after its keyword
 META_DIGIT_H = 0.75                  # digits split from a tempo number are at least this x the number's tallest piece
+TEMPO_MARK_MIN = 0.75           # a metronome mark '♩=N' whose note symbol is not confident counts when it and
+                                # every digit score >= this (light's bold serif: 0.76-0.80) behind a confident '='
 TEXT_LINE_H = (4.0, 2.0)        # ... no more than [1] x the line's median height, and the line no more than [0] x the box's
 TEXT_UNJOIN_S = 2.0             # text components taller than this are opened by TEXT_OPEN_S (thin video lines)
 TEXT_OPEN_S = 0.11              # ... which removes strokes thinner than this; character strokes survive

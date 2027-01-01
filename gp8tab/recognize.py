@@ -26,6 +26,7 @@ class RawChord:
     at: float | None = field(default=None, kw_only=True)   # x of the event it belongs to (pipeline._attach_chords)
     uncertain: bool = field(default=False, kw_only=True)     # set by annotations.read_chords (annotations.Chord)
     clipped: bool = field(default=False, kw_only=True)       # touches the frame top (annotations.Chord)
+    left: float | None = field(default=None, kw_only=True)   # left edge of a name attached by it, px (annotations); None = x
 
 
 # Generic fret recognition (WP4, architecture §4.3): any page with staff.find_systems geometry and an ink mask.

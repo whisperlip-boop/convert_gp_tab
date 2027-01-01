@@ -28,7 +28,7 @@ def _word(*chars: list[tuple[str, float]]) -> tuple[list, list]:
 
 
 @pytest.mark.parametrize("text", ["C", "Am", "F#m7", "Bbmaj7", "Gsus4", "Fadd9", "DM7", "E7", "C/E", "G/B",
-                                  "Am7b5", "Bdim", "Caug", "C(9)", "A7(#9)", "D-7", "C°"])
+                                  "Am7b5", "Bdim", "Caug", "C(9)", "A7(#9)", "D-7", "C°", "D7sus4", "B7sus4"])
 def test_grammar_accepts_chords(text: str) -> None:
     assert annotations.is_chord(text)
 
@@ -1060,3 +1060,164 @@ def test_lone_letter_marks_never_make_a_stroke_style() -> None:
     assert annotations.stroke_style([lone[:10], lone[10:]]) is None
     plain = [annotations.StrokeMark(100.0 * k, "down", True, 0.95, ("up", 0.3), True, 2.6) for k in range(20)]
     assert annotations.stroke_style([plain[:10] + lone[:3], plain[10:]]) is not None
+
+
+# --- Chord names over a 5-line staff (WP-B, "I See The Light": names 8-10 s above the TAB, into the notation reach) --
+
+def _notation_page(name: str = "D7", s: float = 30.0, bar_number: str = "", volta: bool = False) -> np.ndarray:
+    """A 5-line staff (spacing 0.67 s) 4.2 s above a 6-line TAB, a note in it whose stem rises 3.5 spacings above the
+    staff, and `name` (Arial, 1.2 s) with its bottom 2.5 spacings above the staff at x=600 (over that stem's column
+    range); optionally a bar number at the system's left edge 1.3 spacings above the staff and a volta bracket over
+    the name, sharing its rows (light: bars 9 and 13)."""
+    ink_, paper = (30,) * 3, (235,) * 3
+    sp = round(0.67 * s)
+    nt = int(6 * s)
+    tab = nt + 4 * sp + int(4.2 * s)
+    width = int(24 * s)
+    img = np.full((int(tab + 9 * s), width, 3), paper, np.uint8)
+    x0, t = int(1.5 * s), max(1, round(0.05 * s))
+    for k in range(5):
+        img[nt + k * sp:nt + k * sp + t, x0:width - x0] = ink_
+    lines = [tab + round(k * s) for k in range(6)]
+    for y in lines:
+        img[y:y + t, x0:width - x0] = ink_
+    for x in (x0, width // 2, width - x0 - t):
+        img[nt:lines[-1] + t, x:x + t] = ink_
+    for x in (width // 4, 3 * width // 4):
+        digit = render_glyphs.tight(render_glyphs.render("0", _arial(0.85 * s)) >= 128).astype(bool)
+        y0 = lines[2] - digit.shape[0] // 2
+        img[lines[2]:lines[2] + t, x - 4:x + digit.shape[1] + 4] = paper
+        img[y0:y0 + digit.shape[0], x:x + digit.shape[1]][digit] = ink_
+    head_y = nt + 3 * sp
+    cv2.ellipse(img, (520, head_y), (sp // 2 + 2, sp // 2), -20, 0, 360, ink_, -1)
+    img[int(nt - 3.5 * sp):head_y, 520 + sp // 2:520 + sp // 2 + 2] = ink_      # its stem, up past the staff
+    glyph = render_glyphs.tight(render_glyphs.render(name, _arial(1.2 * s)) >= 128).astype(bool)
+    gy = int(nt - 2.5 * sp) - glyph.shape[0]
+    img[gy:gy + glyph.shape[0], 600:600 + glyph.shape[1]][glyph] = ink_
+    if bar_number:
+        number = render_glyphs.render(bar_number, _arial(0.6 * s)) >= 128
+        ny = nt - int(1.3 * sp) - number.shape[0]
+        img[ny:ny + number.shape[0], x0:x0 + number.shape[1]][number] = ink_
+    if volta:
+        by = gy + int(0.7 * s)
+        img[by - int(1.2 * s):by - int(1.2 * s) + 2, 250:700] = ink_
+        img[by - int(1.2 * s):by, 250:252] = ink_
+    return img
+
+
+def test_chord_name_over_a_five_line_staff_is_read_and_attached_by_its_left_edge(caplog) -> None:
+    """WP-B: with a 5-line staff the chord band is measured from its top line, the staff's own ink (a stem rising
+    into the band) is not text, and the name is read whole although it reaches into the notation reach; it carries
+    its left edge (names over notation are left-aligned with their note). A bar number at the system's left edge is
+    no chord and no WARNING."""
+    page = _page(_notation_page("D7", bar_number="17"), "dark")
+    assert page.systems[0].notation is not None
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        got = annotations.read_chords(page, page.systems[0])
+    annotations.clear_caches()
+    assert [c.text for c in got] == ["D7"] and got[0].left is not None and abs(got[0].left - 600) <= 3
+    assert not [r.getMessage() for r in caplog.records]
+
+
+def test_digit_word_at_a_bar_start_over_a_tab_only_system_is_still_warned(caplog) -> None:
+    """cr-text: the bar-number INFO applies over a 5-line staff only; over a TAB a digit word at a bar start in the
+    chord band (a chord whose root is misread, '67' for 'G7') stays a WARNING."""
+    img = _staff_page(text="67", text_x=_page(_staff_page(), "dark").systems[0].bars[1][0] + 3)
+    page = _page(img, "dark")
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        got = annotations.read_chords(page, page.systems[0])
+    annotations.clear_caches()
+    assert got == [] and any("[text]" in r.getMessage() and "'67'" in r.getMessage() for r in caplog.records)
+
+
+def test_volta_bracket_over_a_five_line_staff_is_not_part_of_a_chord_name() -> None:
+    """WP-B: a volta bracket line sharing the name's rows is a line, not a character (light's '2.' bracket over 'C')."""
+    page = _page(_notation_page("C", volta=True), "dark")
+    got = annotations.read_chords(page, page.systems[0])
+    annotations.clear_caches()
+    assert [c.text for c in got] == ["C"]
+
+
+def test_chord_name_over_a_tab_keeps_no_left_edge() -> None:
+    """Over a TAB only, a name is still attached by its centre (spitz): read_chords leaves `left` unset."""
+    page = _page(_staff_page(text="Am7"), "dark")
+    got = annotations.read_chords(page, page.systems[0])
+    annotations.clear_caches()
+    assert [c.text for c in got] == ["Am7"] and got[0].left is None
+
+
+def test_names_mask_drops_ink_joined_to_the_five_line_staff() -> None:
+    """WP-B: text_mask(kind="names") keeps the rows above a 5-line staff, except ink joined to the staff there (stems,
+    beams, heads above it); the plain text mask blanks the whole notation reach."""
+    img = _notation_page("D7")
+    sy = staff.find_systems(img, "dark")[0]
+    raw = ink.ink_mask(img, "dark", sy.s)
+    top, _, sp = sy.notation
+    names = annotations.text_mask(raw, [sy], "names")
+    plain = annotations.text_mask(raw, [sy])
+    stem = (slice(int(top - 3.4 * sp), int(top - sp)), slice(520, 520 + int(sp)))
+    name = (slice(int(top - 4 * sp), int(top - 2.5 * sp)), slice(600, 700))
+    assert raw[stem].any() and not names[stem].any()
+    assert names[name].sum() == raw[name].sum() and not plain[name].any()
+
+
+# --- Metronome mark below the confident level (WP-D, "I See The Light": bold serif '♩=95' at 0.76 / 0.79 / 0.80) ---
+
+_NOTE = [("♩", 0.76), ("2", 0.56), ("4", 0.55)]
+_EQ = [("=", 0.96), (".", 0.79), ("m", 0.75)]
+
+
+def _meta_of(lines: list[list], monkeypatch) -> annotations.MetaText:
+    """read_meta over one blank source whose text lines are `lines` (character options, ' ' between words)."""
+    monkeypatch.setattr(annotations, "_text_lines",
+                        lambda *a, **k: [(chars, [None] * len(chars), 10.0) for chars in lines])
+    profile = SimpleNamespace(polarity="dark", s=20.0)
+    return annotations.read_meta([np.full((200, 400, 3), 235, np.uint8)], profile, where=["page 1 @ 00:00.0"])
+
+
+def test_unconfident_metronome_mark_with_clear_digits_gives_the_tempo(monkeypatch, caplog) -> None:
+    """A '♩' best label before a confident '=' and 2-3 digits, each >= TEMPO_MARK_MIN and MATCH_MARGIN over its
+    runner-up, is the tempo (the short keyword alone would need a confident '♩')."""
+    line = [_NOTE, _EQ, [("9", 0.79), ("g", 0.58)], [("5", 0.79), ("s", 0.69)], [(" ", 1.0)], [("C", 0.81), ("6", 0.79)]]
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        meta = _meta_of([line], monkeypatch)
+    assert meta.tempo == 95.0 and not caplog.records
+
+
+@pytest.mark.parametrize("digits, why", [([[("9", 0.79), ("g", 0.58)], [("5", 0.70), ("s", 0.50)]], "low confidence"),
+                                         ([[("9", 0.79), ("g", 0.75)], [("5", 0.79), ("s", 0.60)]], "low confidence"),
+                                         ([[("9", 0.79), ("g", 0.58)]], "not 2-3 digits ending the word")])
+def test_unclear_metronome_mark_is_warned_not_applied(digits: list, why: str, monkeypatch, caplog) -> None:
+    """WP-D: a metronome mark that falls short (a digit too low, no margin, one digit only) is not applied, and never
+    dropped silently: the WARNING gives the reason."""
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        meta = _meta_of([[_NOTE, _EQ] + digits], monkeypatch)
+    warned = [r.getMessage() for r in caplog.records]
+    assert meta.tempo is None and len(warned) == 1 and "[text] tempo mark" in warned[0] and "page 1" in warned[0]
+    assert why in warned[0]
+
+
+def test_fermata_over_the_tab_under_a_five_line_staff_is_read() -> None:
+    """WP-E (light bars 35-36): with a 5-line staff above, the fermata over the TAB lies in the notation reach that
+    the text mask blanks; read_fermatas reads it on a mask that keeps FERMATA_REACH_S above the TAB's top line."""
+    img = _notation_page("D7")
+    sy = staff.find_systems(img, "dark")[0]
+    top = int(sy.string_y[0])
+    cv2.ellipse(img, (300, top - 40), (25, 25), 0, 180, 360, (30, 30, 30), 4)         # 1.3 s above the top line
+    cv2.circle(img, (300, top - 47), 4, (30, 30, 30), -1)
+    page = _page(img, "dark")
+    sy = page.systems[0]
+    events = [recognize.RawEvent(x, "notes", []) for x in (240.0, 303.0, 350.0)]
+    annotations.annotate(page, sy, events, "dark")
+    annotations.clear_caches()
+    assert [e.fermata for e in events] == [False, True, False]
+
+
+@pytest.mark.parametrize("digits, value", [([("2", 0.9), ("9", 0.9)], "29"), ([("4", 0.9), ("0", 0.9), ("0", 0.9)], "400")])
+def test_metronome_mark_out_of_range_is_warned_as_such(digits: list, value: str, monkeypatch, caplog) -> None:
+    """qa-text M3: a clear metronome mark whose value is outside 30-300 is not applied, and its WARNING says so."""
+    chars = [[(d, sc), ("s", 0.5)] for d, sc in digits]
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        meta = _meta_of([[_NOTE, _EQ] + chars], monkeypatch)
+    warned = [r.getMessage() for r in caplog.records]
+    assert meta.tempo is None and len(warned) == 1 and f"{value} is out of range" in warned[0]

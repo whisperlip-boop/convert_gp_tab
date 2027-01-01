@@ -13,16 +13,18 @@ from .recognize import RawChord, where
 
 log = logging.getLogger(__name__)
 
-# ADR 0005 §3: ROOT ACC? QUAL? EXT* (/ROOT ACC?)?, extensions optionally parenthesised; the extension digits are
-# the musical ones (a '1' or '8' after a chord is a misread '7' or '6', never a chord tone)
+# ADR 0005 §3: ROOT ACC? QUAL? EXT* SUS? (/ROOT ACC?)?, extensions optionally parenthesised; the extension digits are
+# the musical ones (a '1' or '8' after a chord is a misread '7' or '6', never a chord tone); SUS is a suspension after
+# the extensions ('D7sus4', 'B7sus4': light)
 _DEG = r"(?:2|4|5|6|7|9|11|13)"
 _EXT = rf"(?:[b#]?{_DEG}|\([b#]?{_DEG}\))"
-CHORD_RE = re.compile(rf"[A-G][#b]?(?:maj|min|dim|aug|sus|add|m|M|\+|-|°)?{_EXT}*(?:/[A-G][#b]?)?")
+_SUS = r"(?:sus[24])?"
+CHORD_RE = re.compile(rf"[A-G][#b]?(?:maj|min|dim|aug|sus|add|m|M|\+|-|°)?{_EXT}*{_SUS}(?:/[A-G][#b]?)?")
 # architect (WP6): when no musical reading fits, a '1' or '8' extension is accepted, and that chord is uncertain
 _LOOSE = r"(?:2|4|5|6|7|9|11|13|1|8)"
 _LOOSE_EXT = rf"(?:[b#]?{_LOOSE}|\([b#]?{_LOOSE}\))"
-CHORD_LOOSE_RE = re.compile(rf"[A-G][#b]?(?:maj|min|dim|aug|sus|add|m|M|\+|-|°)?{_LOOSE_EXT}*(?:/[A-G][#b]?)?")
-SUFFIX_RE = re.compile(rf"(?:[#b]?(?:maj|min|dim|aug|sus|add|m|M|\+|-|°){_EXT}*|[#b]?{_EXT}+)(?:/[A-G][#b]?)?")
+CHORD_LOOSE_RE = re.compile(rf"[A-G][#b]?(?:maj|min|dim|aug|sus|add|m|M|\+|-|°)?{_LOOSE_EXT}*{_SUS}(?:/[A-G][#b]?)?")
+SUFFIX_RE = re.compile(rf"(?:[#b]?(?:maj|min|dim|aug|sus|add|m|M|\+|-|°){_EXT}*|[#b]?{_EXT}+){_SUS}(?:/[A-G][#b]?)?")
 REJECT_LABELS = frozenset({"P", "H", "T", "other"})     # technique letters, rehearsal letters, notation ink
 _NORMALISE = str.maketrans({"♯": "#", "♭": "b", "−": "-"})
 
@@ -117,19 +119,33 @@ class Box:
         return self.y + self.h
 
 
-def text_mask(mask: np.ndarray, systems: list[staff.System]) -> np.ndarray:
+def text_mask(mask: np.ndarray, systems: list[staff.System], kind: str = "text") -> np.ndarray:
     """The ink outside every staff band (ADR 0005 §1), full width: each TAB staff +- TEXT_STAFF_MARGIN_S and its
     rhythm band (stems and beams, RHYTHM_BAND_S below the bottom line); with a 5-line staff above the TAB, from
-    NOTATION_REACH of its spacings above its top line down to the TAB."""
+    NOTATION_REACH of its spacings above its top line down to the TAB. Other kinds differ only there:
+    "names" (the chord pass) blanks that staff only from TEXT_STAFF_MARGIN_S of its spacings above its top line and
+    removes the ink joined to it above (stems, beams, note heads): chord names printed over the notation reach into
+    its reach (light: their bottoms 2.4-4 spacings above the staff) and stay whole. "fermatas" (read_fermatas) keeps
+    the rows within FERMATA_REACH_S above the TAB's top line, where the fermatas over the TAB sit (light bars 35-36)."""
     out = mask.astype(bool).copy()
     for sy in systems:
         m = layout.TEXT_STAFF_MARGIN_S * sy.s
         out[max(0, int(sy.string_y[0] - m)):int(np.ceil(sy.string_y[-1] + layout.RHYTHM_BAND_S * sy.s)) + 1] = False
-        if sy.notation is not None:
-            # a 5-line staff, its ledger/stem reach above it and everything down to the TAB is notation, never
-            # text (lead, WP6: interstellar's stems, beams and note heads)
-            top, _, spacing = sy.notation
-            out[max(0, int(top - layout.NOTATION_REACH * spacing)):int(sy.string_y[0]) + 1] = False
+        if sy.notation is None:
+            continue
+        top, _, spacing = sy.notation
+        if kind == "names":
+            edge = max(0, int(top - layout.TEXT_STAFF_MARGIN_S * spacing))
+            out[edge:int(sy.string_y[0]) + 1] = False
+            if edge > 0:
+                _, labels = cv2.connectedComponents(out[:edge].astype(np.uint8), connectivity=8)
+                joined = np.unique(labels[edge - 1][labels[edge - 1] > 0])
+                out[:edge][np.isin(labels, joined)] = False
+            continue
+        # a 5-line staff, its ledger/stem reach above it and everything down to the TAB is notation, never
+        # text (lead, WP6: interstellar's stems, beams and note heads)
+        bottom = int(sy.string_y[0] - layout.FERMATA_REACH_S * sy.s) if kind == "fermatas" else int(sy.string_y[0]) + 1
+        out[max(0, int(top - layout.NOTATION_REACH * spacing)):max(0, bottom)] = False
     if systems:
         _unjoin(out, systems[0].s)
     return out
@@ -348,19 +364,22 @@ def unreadable_root(plain: str, sure: bool) -> bool:
     return sure and len(plain) >= 2 and plain[0] not in ROOTS and SUFFIX_RE.fullmatch(normalise(plain[1:])) is not None
 
 
-_MASKS: list[tuple[np.ndarray, str, int, np.ndarray]] = []     # (image, polarity, systems id, text mask), newest last
+# (image, polarity, systems id, kind, text mask), newest last
+_MASKS: list[tuple[np.ndarray, str, int, str, np.ndarray]] = []
 
 
-def _page_text(page, system: staff.System, polarity: str | None, image: np.ndarray | None) -> np.ndarray:
-    """The text mask of a page image, computed once per image and reused by every system and reader (cr-frets)."""
+def _page_text(page, system: staff.System, polarity: str | None, image: np.ndarray | None,
+               kind: str = "text") -> np.ndarray:
+    """The text mask of a page image (text_mask; `kind` as there), computed once per image and reused by every
+    system and reader (cr-frets)."""
     image = page.image if image is None else image
     if polarity is None:
         polarity = staff.detect_polarity(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
-    for img, pol, key, mask in _MASKS:
-        if img is image and pol == polarity and key == id(page.systems):
+    for img, pol, key, got, mask in _MASKS:
+        if img is image and pol == polarity and key == id(page.systems) and got == kind:
             return mask
-    mask = text_mask(ink.ink_mask(image, polarity, system.s), page.systems)
-    _MASKS.append((image, polarity, id(page.systems), mask))
+    mask = text_mask(ink.ink_mask(image, polarity, system.s), page.systems, kind)
+    _MASKS.append((image, polarity, id(page.systems), kind, mask))
     del _MASKS[:-layout.MASK_CACHE]
     return mask
 
@@ -385,11 +404,14 @@ def _chords(mask: np.ndarray, page, system: staff.System, scale: float, image: n
 def _chord_read(mask: np.ndarray, page, system: staff.System, scale: float, image: np.ndarray | None = None,
                 polarity: str | None = None) -> tuple[list[tuple[Chord, list[Box]]], tuple[float, int] | None]:
     """_chord_pass computed once per page image (`image`, else page.image), polarity and system (stroke_marks,
-    read_strokes and annotate all need it; `mask` is that image's text mask)."""
+    read_strokes and annotate all need it; `mask` is that image's text mask; a system with a 5-line staff is read on
+    the page's "names" text mask instead, text_mask)."""
     image = page.image if image is None else image
     for img, pol, sy, k, result in _CHORD_PASSES:
         if img is image and pol == polarity and sy is system and k == scale:
             return result
+    if system.notation is not None:
+        mask = _page_text(page, system, polarity, image, "names")
     result = _chord_pass(mask, page, system, scale)
     _CHORD_PASSES.append((image, polarity, system, scale, result))
     del _CHORD_PASSES[:-layout.CHORD_CACHE]
@@ -401,8 +423,8 @@ def _chord_pass(mask: np.ndarray, page, system: staff.System,
     """The chords with their character boxes, and the clipped chord row's unread marks (x of the first, count) when
     they are reported (the caller logs them: once per system for read_chords, once per video in the pipeline)."""
     s = system.s
-    top = system.string_y[0]
-    dots = _dots(mask, system)
+    top = _names_base(system)
+    dots = _dots(mask, system, top)
     every = components(mask, s)
     # chord names cut by the frame's top edge show only their lowest rows (qa-glyph B1: dream page 2): never silent
     # every character-sized mark touching the frame's top edge is cut (cr-frets: capitals keep enough height to pass
@@ -414,6 +436,10 @@ def _chord_pass(mask: np.ndarray, page, system: staff.System,
     band = [b for b in every if int(top - layout.CHORD_BAND_S * s) <= b.y and b.y1 <= top
             and layout.CHAR_H_S[0] * s <= b.h <= layout.CHAR_H_S[1] * s
             and system.x0 - s <= b.x and b.x1 <= system.x1 + s]
+    if system.notation is not None:
+        # over a 5-line staff the band holds its volta brackets and slurs: a line, not a character (light's '2.'
+        # bracket shares a word with the 'C' under its end)
+        band = [b for b in band if b.w <= layout.NAMES_LINE_ASPECT * b.h]
     out: list[tuple[Chord, list[Box]]] = []
     rejected: dict[str, int] = {}
     for line in lines_of(band):
@@ -482,8 +508,10 @@ def _chord_pass(mask: np.ndarray, page, system: staff.System,
                 # chords that touch the top read confidently; a cut glyph loses its confident match instead)
                 cut = any(b.y == 0 for b in word.boxes)
                 sure = not (got.uncertain or dangling)
+                # a name over a 5-line staff is engraved left-aligned with its note (light); over a TAB it is placed
+                # by its centre (spitz): pipeline._attach_chords
                 chord = Chord(word.x, got.text, got.score, bool(not sure or cut), cut, float(word.boxes[0].h),
-                              sure)
+                              sure, left=None if system.notation is None else float(word.boxes[0].x))
                 out.append((chord, word.boxes))
                 if got.uncertain:
                     log.warning("%s: [text] chord '%s' read with uncertain character(s) at position(s) %s "
@@ -491,9 +519,13 @@ def _chord_pass(mask: np.ndarray, page, system: staff.System,
                 elif dangling:
                     log.warning("%s: [text] chord '%s' uncertain: an unreadable mark follows it (best reading '%s')",
                                 at, got.text, dangling)
+            elif plain.isdigit() and rest and system.notation is not None and _at_bar_start(word, system):
+                # over a 5-line staff the band reaches the bar numbers; a TAB-only system keeps its WARNINGs
+                log.info("%s: [text] '%s' at a bar start is a bar number, not a chord name", at, plain)
             elif plain.startswith("!"):
                 # technique letters next to a TAB note (H, P) belong to [technique]; other rejected words are text
-                tag = "[technique]" if top - min(b.y for b in word.boxes) <= layout.TECHNIQUE_REACH_S * s else "[text]"
+                tag = ("[technique]" if system.string_y[0] - min(b.y for b in word.boxes) <= layout.TECHNIQUE_REACH_S * s
+                       else "[text]")
                 log.info("%s: %s '%s' is not a chord name (reject label)", at, tag, plain[1:])
                 rejected[tag] = rejected.get(tag, 0) + 1
             elif first:
@@ -536,12 +568,24 @@ def join_ok(joined: Decoded, own: int) -> bool:
     return slash < 0 or not any(i >= own and i >= slash for i in joined.uncertain)
 
 
-def _dots(mask: np.ndarray, system: staff.System) -> list[Box]:
+def _at_bar_start(word: "Word", system: staff.System) -> bool:
+    """The word starts within BAR_NO_X_S of the system's start or a barline (where bar numbers are printed)."""
+    starts = [system.x0] + [b for _, b in system.barlines]
+    return min(abs(e - word.boxes[0].x) for e in starts) <= layout.BAR_NO_X_S * system.s
+
+
+def _names_base(system: staff.System) -> float:
+    """The line the chord band (CHORD_BAND_S) is measured from: the top line of the system's 5-line staff when it has
+    one (the names are printed over the notation: light), else its top TAB line."""
+    return float(system.notation[0]) if system.notation is not None else system.string_y[0]
+
+
+def _dots(mask: np.ndarray, system: staff.System, top: float | None = None) -> list[Box]:
     """Period-sized specks of the chord band (at most TEXT_DOT_MAX_S, at least a third of TEXT_MIN_S in both
     directions; compact: at most DOT_MAX_ASPECT long and DOT_MIN_FILL filled, so the thin fragments of a live-video
     line under summer's 'F♯ m7' are none; characters are at least CHAR_H_S[0] tall): the periods of 'D.C.', 'Gt.'."""
     s = system.s
-    top = system.string_y[0]
+    top = system.string_y[0] if top is None else top           # the chord band's base line (_names_base)
     y0 = max(0, int(top - layout.CHORD_BAND_S * s))
     n, _, st, _ = cv2.connectedComponentsWithStats(mask[y0:int(top)].astype(np.uint8), connectivity=8)
     out = []
@@ -832,7 +876,9 @@ def annotate(page, system: staff.System, events: list, polarity: str | None = No
         if cut is not None:
             cut.append(row)
     _strokes(mask, page, system, events, scale, [b for _, boxes in chords for b in boxes], style)
-    read_fermatas(mask, page, system, events, scale)
+    # over a 5-line staff, the fermatas above the TAB lie in the blanked notation reach (light bars 35-36)
+    read_fermatas(mask if system.notation is None else _page_text(page, system, polarity, image, "fermatas"), page,
+                  system, events, scale)
     if hopos:
         read_hopos(mask, page, system, events, scale)
     return [c for c, _ in chords]
@@ -1383,6 +1429,37 @@ def _sure(options: Options) -> bool:
     return best >= layout.MATCH_MIN and best - second >= layout.MATCH_MARGIN
 
 
+def _metronome(chars: list[Options]) -> tuple[int | None, str, str] | None:
+    """A metronome mark that _find cannot take because its note symbol is not confident (light's bold serif '♩=95':
+    0.76 / 0.79 / 0.80): the first '♩' best label right before a confident '=', then 2-3 digit best labels ending
+    the word. Its value counts when the note symbol and every digit score at least TEMPO_MARK_MIN, each MATCH_MARGIN
+    over its runner-up.
+
+    Returns:
+        (value, or None when it does not count; the characters' scores as text; why it does not count, '' when it
+        does), or None when no '♩' stands before a confident '='.
+    """
+    for k in range(len(chars) - 1):
+        if chars[k][0][0] != "♩" or chars[k + 1][0][0] != "=" or not _sure(chars[k + 1]):
+            continue
+        run = []
+        j = k + 2
+        while j < len(chars) and chars[j][0][0].isdigit() and len(run) < 3:
+            run.append(chars[j])
+            j += 1
+        scores = ", ".join(f"'{c[0][0]}' {c[0][1]:.2f}" for c in [chars[k], chars[k + 1]] + run)
+        if len(run) < 2 or not (j == len(chars) or chars[j][0][0] == " "):
+            return None, scores, "not 2-3 digits ending the word"
+
+        def clear(c: Options) -> bool:
+            return c[0][1] >= layout.TEMPO_MARK_MIN and (len(c) < 2 or c[0][1] - c[1][1] >= layout.MATCH_MARGIN)
+
+        if not all(clear(c) for c in [chars[k]] + run):
+            return None, scores, "low confidence"
+        return int("".join(c[0][0] for c in run)), scores, ""
+    return None
+
+
 def _number(chars: list[Options], start: int, digits: int) -> int | None:
     """The first run of up to `digits` characters read as digits (best label) within META_NUMBER_REACH characters
     after `start` (skipping '.', '=', spaces and a word such as 'fret'); None when one of its digits is not
@@ -1513,6 +1590,19 @@ def read_meta(images: list[np.ndarray], profile, systems: list[list[staff.System
             for words, digits, lo, hi, hits, what in ((CAPO_WORDS, 2, 1, 12, capos, "capo"),
                                                        (TEMPO_WORDS, 3, 30, 300, tempos, "tempo")):
                 end = _find(chars, words)
+                if end is None and what == "tempo":
+                    mark = _metronome(chars)
+                    at = where[k] if where and k < len(where) else f"source {k}"
+                    if mark is not None and mark[0] is not None and lo <= mark[0] <= hi:
+                        log.info("%s: metronome mark read below the confident level (%s): tempo %d", at, mark[1],
+                                 mark[0])
+                        hits.append((mark[0], k, text))
+                        found = True
+                    elif mark is not None and mark[0] is not None:      # never dropped silently (WP-D)
+                        log.warning("[text] tempo mark '%s' in %s: %d is out of range (%d-%d); not applied", text,
+                                    at, mark[0], lo, hi)
+                    elif mark is not None:
+                        log.warning("[text] tempo mark '%s' in %s: %s (%s); not applied", text, at, mark[2], mark[1])
                 if end is None:
                     continue
                 value = _number(chars, end, digits)

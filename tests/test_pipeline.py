@@ -120,6 +120,15 @@ def test_chord_goes_to_the_nearest_event_at_or_after_it(caplog) -> None:
     assert len(text) == 2 and "Dm" in text[0] and "x=880" in text[0] and "E" in text[1]
 
 
+def test_chord_with_a_left_edge_goes_to_the_event_at_or_after_that_edge() -> None:
+    """WP-B (light): a name read over a 5-line staff is left-aligned with its note: its left edge, not its centre,
+    picks the event ('D7' from x=650 to 706 over the note at x=658; the centre rule would take the next one)."""
+    page = _page(0, [(0, 1600)])
+    bar = _bar_with([658, 715, 900])
+    pipeline._attach_chords(page, [[bar]], [[RawChord(679.0, "D7", 1.0, left=650.0)]])
+    assert bar.chords[0].at == 658
+
+
 TAG = re.compile(r"\[(note|rhythm|technique|text|page)\]")
 
 
