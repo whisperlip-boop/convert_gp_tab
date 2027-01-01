@@ -488,6 +488,13 @@ def _rhythm_prelude(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], 
     # a per-bar meter is estimated from spacing only for bars that overflow the meter, or in a video without marks
     free = not any(e.mark is not None and e.mark.value is not None and not e.mark.staff
                    for raw in ordered for e in raw.events)
+    # durations read from a standard staff with no time signature read anywhere: a spacing bar keeps the voted (or
+    # default) meter when its columns fit it, instead of estimating one per bar (I See The Light: 8 false 3/4 and 6/4
+    # bars). The meter is deliberately not held as if read: a held meter is carried on from a bar that overflows it
+    # (lead ruling F-72a), so one misread bar would spread its meter; unheld, it keeps that meter to itself. With a
+    # time signature read, F-72a applies unchanged.
+    if free and not text.meters and any(e.mark is not None and e.mark.staff for raw in ordered for e in raw.events):
+        free = False
     return meter, u, pads, grid, free
 
 

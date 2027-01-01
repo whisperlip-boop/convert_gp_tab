@@ -559,7 +559,8 @@ class Note:
 def read_notation(mask: np.ndarray, system: System) -> list[Note]:
     """Noteheads with stems of the 5-line staff above a TAB system (architecture §4.4 standard-staff style, WP5c).
     Durations only: the staff is never a note source. A stem is vertical ink >= NOTE_STEM_MIN_S tall in the notation
-    band; a head is looked for at both ends (left of an up-stem's bottom, right of a down-stem's top);
+    band; a head is looked for at both ends (left of an up-stem's bottom, right of a down-stem's top; retried a
+    little towards the stem, never high above the staff where chord names sit);
     filled heads with 0 / 1 / 2 beams or flags at the tip are quarter / 8th / 16th, hollow heads with a stem halves;
     a dot right of the head adds half. All sizes in the notation staff's own spacing.
 
@@ -596,10 +597,15 @@ def read_notation(mask: np.ndarray, system: System) -> list[Note]:
         # either end may carry a head (an up-stem's bottom, a down-stem's top); a beam's ink at the other end must
         # not decide it, so each end with head ink is read (a spurious one finds no TAB column or a longer value)
         for up, end, side in ((True, b, -1), (False, a, 1)):
-            if (_head_fill(mask, x, end, sn, side) < layout.NOTE_HEAD_MIN_FILL
-                    or not _head_extent(short, x, cw, end, sn, side)):
+            for y in (end, end + side * layout.NOTE_HEAD_RETRY_S * sn):     # at the end, then towards the stem
+                if (_head_fill(mask, x, y, sn, side) >= layout.NOTE_HEAD_MIN_FILL
+                        and _head_extent(short, x, cw, y, sn, side)):
+                    break
+            else:
                 continue
-            hx, hy = x + side * layout.NOTE_HEAD_DX_S * sn, end
+            hx, hy = x + side * layout.NOTE_HEAD_DX_S * sn, y
+            if hy < top - layout.NOTE_HEAD_ABOVE_S * sn:
+                continue
             filled = _centre_fill(mask, hx, hy, sn) >= layout.NOTE_FILLED
             flipped = mask[::-1] if up else mask
             tip = h - 1 - a if up else b

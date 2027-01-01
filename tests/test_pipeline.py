@@ -799,3 +799,22 @@ def test_a_parenthesised_fret_under_a_diamond_is_a_ghost_note_even_after_the_sam
     text.bar_of = {id(pages[0][1][0]): 60, id(pages[0][1][1]): 61}
     assert pipeline._harmonic_notices(pages, text) == [
         "Parenthesised frets under diamond noteheads (harmonics) are written as ghost notes, not ties: bar 61."]
+
+
+def _staff_bar(x0: int) -> RawBar:
+    return RawBar(0, 0, 0, x0, x0 + 400, [RawEvent(x0 + 10 + 100 * k, "notes", [RawNote(1, 3, False, False, SURE)],
+                                                   mark=RhythmMark(4, staff=True)) for k in range(4)], [], [])
+
+
+def test_staff_durations_without_a_time_signature_keep_the_meter_in_spacing_bars() -> None:
+    """dev-rhythm WP2 (I See The Light: 8 false 3/4 and 6/4 bars): durations from a standard staff and no time
+    signature read - a spacing bar whose columns fit the default/voted 4/4 keeps it instead of estimating 3/4; a bar
+    that overflows takes its own meter, and (not held, so no F-72a carry) the next spacing bar is back in 4/4."""
+    page = _page(0, [(0, 400), (400, 800), (800, 1100), (1100, 1700), (1700, 2000), (2000, 2400)])
+    raws = [_staff_bar(0), _staff_bar(400), _unmarked(0, 800, 12, 25), _unmarked(0, 1100, 24, 25),
+            _unmarked(0, 1700, 12, 25), _staff_bar(2000)]
+    for k, b in enumerate(raws):
+        b.slot = k
+    bars = pipeline._resolve_rhythm([(page, raws)], 1.0, pipeline._Text())
+    assert [b.source for b in bars] == ["staff", "staff", "spacing", "spacing", "spacing", "staff"]
+    assert [b.time_sig for b in bars] == [(4, 4), (4, 4), (4, 4), (6, 4), (4, 4), (4, 4)]

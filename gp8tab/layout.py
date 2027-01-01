@@ -328,7 +328,8 @@ LONG_GAP = 1.25                  # ... a gap this many times the bar's usual one
 NOTE_REACH_S = 4.5              # notation band: from this far above the 5-line staff down to the TAB
 NOTE_TAB_GAP_S = 0.3            # ... ending this many TAB spacings above the TAB's top line
 NOTE_STEM_MIN_S = 1.5           # a stem: vertical ink at least this tall (a beamed pair's head can sit near the beam)
-NOTE_STEM_MAX_W_S = 0.25        # ... and at most this wide
+NOTE_STEM_MAX_W_S = 0.35        # ... and at most this wide: stems print up to 0.30 (I See The Light: 5 px at 16.4);
+#                                 chord-name strokes (0.36) and stacked chord heads (0.4+) stay out
 NOTE_HEAD_DX_S = 0.62           # head centre this far beside its stem (left of an up-stem, right of a down-stem)
 NOTE_HEAD_BOX_S = (1.3, 0.9)    # (w, h) box beside a stem end where a head is looked for
 NOTE_HEAD_MIN_FILL = 0.25       # ... ink share of that box for a head to be there
@@ -339,12 +340,19 @@ NOTE_BEAM_STRIP_S = 0.5         # ... in a strip this wide beside the stem
 NOTE_BEAM_FILL = 0.6            # ... a row is beam ink when this share of the strip is ink
 NOTE_BEAM_MIN_S = 0.3           # ... in runs at least this thick (ledger lines are thinner)
 NOTE_DOT_DX_S = (0.8, 1.9)      # an augmentation dot: right of the head centre by this
-NOTE_DOT_DY_S = 0.7             # ... within this above or below it
+NOTE_DOT_DY_S = 1.1             # ... within this above or below it (a chord's dot can sit a space above the head
+#                                 at its stem end: I See The Light p5)
 NOTE_DOT_SIZE_S = (0.2, 0.7)    # ... a whole component this wide and tall
 NOTE_RUN_REMOVE_S = 1.5        # head-end test: horizontal runs this long (staff/ledger lines, beams) removed ...
 NOTE_HEAD_EXTENT_S = (0.8, 1.6)  # ... a head's ink then reaches this far beside the stem (a flag less, a beam end nothing)
 NOTE_HEAD_GAP_S = 0.15          # ... contiguous from the stem (a dot after a gap this wide is not the head)
 NOTE_HEAD_ROWS_S = 0.35         # ... in the rows this close to the stem end
+NOTE_HEAD_RETRY_S = 0.45        # head tests failing at the stem end are retried this far towards the stem (the end
+#                                 overshoots the head onto a line, where other ink - a ledger line, a neighbouring
+#                                 head - reaches too far)
+NOTE_HEAD_ABOVE_S = 2.25        # no head this far above the staff's top line: chord-name letters and beam corners sit
+#                                 there (I See The Light: 2.5-4.6). A C6 on two ledger lines (2.0, INTERSTELLAR p21) is
+#                                 kept; a real note higher (D6 up) is lost and its bar falls back to spacing
 NOTE_COLUMN_S = 0.8             # a head belongs to the TAB event within this of its x
 
 # --- Diamond noteheads over a parenthesised fret (WP5, harmonics printed "(n)"): head shape in the staff's spacing sn

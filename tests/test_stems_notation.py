@@ -227,3 +227,66 @@ def test_a_parenthesised_fret_records_the_diamond_over_its_column() -> None:
     tied = RawEvent(450, "notes", [RawNote(3, 2, False, True, None)])
     stems.mark_heads([RawBar(0, 0, 0, 40, 1160, [harmonic, tied], [], [])], heads, SN, img.astype(bool))
     assert [n.head for n in harmonic.notes] == ["diamond", ""] and tied.notes[0].head == ""
+
+
+def _stem_rect(img: np.ndarray, x: int, step: int, up: bool, width: int) -> None:
+    """A filled notehead at x on staff step `step` with a stem `width` px wide drawn as a rectangle on its side."""
+    _note(img, x, step, up, stem=False)
+    y = int(round(TOP + 4 * SN - step * SN / 2))
+    edge = x + int(0.62 * SN) - 1 if up else x - int(0.62 * SN) + 1
+    a, b = (int(y - 3.5 * SN), y) if up else (y, int(y + 3.5 * SN))
+    cv2.rectangle(img, (edge - width // 2, a), (edge - width // 2 + width - 1, b), 1, -1)
+
+
+def test_stems_up_to_a_third_of_a_space_wide_are_read() -> None:
+    """dev-rhythm WP1 (I See The Light: 71 of 248 stems are 5 px at sn 16.4 = 0.30 sn): quarters on 5 px stems
+    (0.29 sn here), up and down, read; a 7 px (0.41 sn) stroke with a head beside it - as wide as stacked chord heads
+    or a chord-name letter's stroke - still does not."""
+    img = _canvas()
+    _stem_rect(img, 200, 6, up=True, width=5)
+    _stem_rect(img, 400, 2, up=False, width=5)
+    _stem_rect(img, 600, 6, up=True, width=7)
+    notes = stems.read_notation(img.astype(bool), _system())
+    assert [stems.notation_value(notes, x, SN) for x in (200, 400, 600)] == [(4, 0), (4, 0), None]
+
+
+def test_head_tests_are_retried_inward_when_other_ink_crowds_the_stem_end() -> None:
+    """dev-rhythm WP3a (I See The Light p5 x=1736, p8 x=1070): other ink beside the stem end (a ledger line, a
+    neighbouring head) makes the head reach too far there; the head tests are retried NOTE_HEAD_RETRY_S towards the
+    stem and find the quarter."""
+    img = _canvas()
+    _note(img, 300, 6, up=True)
+    y = int(round(TOP + 4 * SN - 6 * SN / 2))
+    cv2.ellipse(img, (300 - int(1.2 * SN), int(round(y + 0.75 * SN))), (int(0.62 * SN), int(0.45 * SN)), -20, 0, 360,
+                1, -1)                                          # a head left of and below the stem end, touching it
+    notes = stems.read_notation(img.astype(bool), _system())
+    assert stems.notation_value(notes, 300, SN) == (4, 0)
+
+
+def test_a_dot_up_to_a_space_above_the_head_counts() -> None:
+    """dev-rhythm WP3b (I See The Light p5 x=443: the chord's dot sits 1 sn above the head at its stem end): a dot
+    whose box reaches about 1 sn above the head is found; one 1.5 sn above is not the head's."""
+    img = _canvas()
+    for x, dy in ((300, 0.65), (600, 1.5)):
+        _note(img, x, -3, up=True)                              # below the staff: no line touches the dot
+        y = int(round(TOP + 4 * SN + 3 * SN / 2))
+        cv2.circle(img, (int(x + 1.25 * SN), int(round(y - dy * SN))), int(0.2 * SN), 1, -1)
+    notes = stems.read_notation(img.astype(bool), _system())
+    assert [stems.notation_value(notes, x, SN) for x in (300, 600)] == [(4, 1), (4, 0)]
+
+
+def test_no_head_is_read_in_the_chord_name_zone_above_the_staff() -> None:
+    """dev-rhythm WP3c (I See The Light p3: chord letters read as 16ths, beam corners as halves, 2.5-4.6 sn above the
+    staff): a head-and-stem shape 2.7 sn above the staff's top line is not a head, so the half note below it keeps its
+    value; a C6 quarter on two ledger lines (2 sn above, INTERSTELLAR p21) still reads."""
+    img = _canvas()
+    _note(img, 600, 12, up=False)                               # C6 ...
+    for k in (1, 2):                                            # ... on its two ledger lines
+        img[int(round(TOP - k * SN)):int(round(TOP - k * SN)) + 2, 600 - int(SN):600 + int(SN)] = 1
+    _note(img, 300, 2, up=True, filled=False)
+    y = int(TOP - 2.7 * SN)
+    axes = (int(0.62 * SN), int(0.45 * SN))
+    cv2.ellipse(img, (300, y), axes, -20, 0, 360, 1, -1)
+    cv2.line(img, (300 + axes[0] - 1, y), (300 + axes[0] - 1, int(y - 2 * SN)), 1, 2)
+    notes = stems.read_notation(img.astype(bool), _system())
+    assert [stems.notation_value(notes, x, SN) for x in (300, 600)] == [(2, 0), (4, 0)]
