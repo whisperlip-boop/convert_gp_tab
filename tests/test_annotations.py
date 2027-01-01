@@ -719,7 +719,7 @@ def test_pipeline_reports_each_chord_line_once(monkeypatch, caplog) -> None:
     monkeypatch.setattr(annotations, "_chord_pass", noisy)
     annotations.clear_caches()
     per = [[RawBar(0, 0, k, a, b, [], [], []) for k, (a, b) in enumerate(page.systems[0].bars)]]
-    scan = SimpleNamespace(profile=SimpleNamespace(polarity="dark"), fps=24.0, pages=[page])
+    scan = SimpleNamespace(profile=SimpleNamespace(polarity="dark"), fps=24.0, pages=[page], tape=False)
     with caplog.at_level(logging.WARNING, logger="gp8tab"):
         pipeline._annotate(scan, [(page, [], per)], 1.0, pipeline._Text())
     assert len([r for r in caplog.records if "unreadable mark" in r.getMessage()]) == 1
@@ -740,7 +740,7 @@ def test_annotation_warnings_of_a_late_frame_that_differs_are_not_repeated(monke
     monkeypatch.setattr(annotations, "_chord_pass", noisy)
     annotations.clear_caches()
     per = [[RawBar(0, 0, k, a, b, [], [], []) for k, (a, b) in enumerate(page.systems[0].bars)]]
-    scan = SimpleNamespace(profile=SimpleNamespace(polarity="dark"), fps=24.0, pages=[page])
+    scan = SimpleNamespace(profile=SimpleNamespace(polarity="dark"), fps=24.0, pages=[page], tape=False)
     text = pipeline._Text()
     with caplog.at_level(logging.WARNING, logger="gp8tab"):
         pipeline._annotate(scan, [(page, [], per)], 1.0, text)
@@ -791,6 +791,224 @@ def test_marlboro_pick_strokes_are_marks() -> None:
     annotations.clear_caches()
     assert len(marks) >= 15 and all(m.above and 2.3 <= m.dy <= 2.9 for m in marks), [(m.stroke, m.dy) for m in marks]
     assert {m.stroke for m in marks} == {"down", "up"}
+
+
+@pytest.mark.parametrize("text, shift", [
+    ("Tune down 1/2 step", -1), ("Tuned down half step", -1), ("Half step down", -1), ("1/2 Step Down", -1),
+    ("Eb tuning", -1), ("E♭ Tuning", -1),
+    ("Drop D tuning", None), ("Tuning: DADGAD", None), ("Tune down 1 step", None), ("Tune to open G", None),
+    ("Tuning", None), ("1 1/2 step down", None), ("Drop D tuning, 1/2 step down", None)])
+def test_tuning_text_gives_a_shift_only_for_a_uniform_half_step_down(text: str, shift: int | None) -> None:
+    """WP6: only the spellings of one uniform shift that GP8 is known to encode; any other tuning text keeps standard
+    tuning (and the notice)."""
+    assert annotations.tuning_shift(text) == shift
+
+
+def test_a_tuning_card_line_sets_the_shift_and_an_unknown_one_does_not(monkeypatch, caplog) -> None:
+    """WP6: read_meta carries the first named shift; a tuning line that names none keeps tuning_text only."""
+    def line(text):
+        return [[(c, 0.95)] for c in text], [None if c == " " else np.ones((20, 8), np.uint8) for c in text], 10.0
+
+    for texts, shift in ((["Drop D tuning", "Tune down 1/2 step"], -1), (["Drop D tuning"], 0)):
+        monkeypatch.setattr(annotations, "_text_lines", lambda *a, **k: [line(t) for t in texts])
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="gp8tab.annotations"):
+            meta = annotations.read_meta([np.zeros((10, 10, 3), np.uint8)], SimpleNamespace(polarity="light", s=20.0))
+        assert meta.tuning_text and meta.tuning == shift
+        assert meta.tuning_line == ("Tune down 1/2 step" if shift else "Drop D tuning")     # cr-final m6
+        warned = [r.getMessage() for r in caplog.records if "tuning text" in r.getMessage()]
+        assert warned[-1].endswith("written as a -1 semitone shift" if shift else "standard tuning written")
+
+
+TUNE_LINES = ROOT / "tools" / "glyph_sources" / "chauchau" / "tune_lines"
+CHAUCHAU = ROOT / "correct" / "델리스파이스 - 챠우챠우 (너의 목소리가 들려).mp4"
+
+
+def _tune_line(name: str) -> tuple[np.ndarray, float]:
+    png = TUNE_LINES / name
+    if not png.exists():
+        pytest.skip(f"harvested tuning line not found: {png}")
+    mask = cv2.imdecode(np.fromfile(str(png), np.uint8), cv2.IMREAD_GRAYSCALE) > 0
+    (line, h), = annotations.line_images(mask, 20.74)          # chauchau's string spacing
+    return line, h
+
+
+@pytest.mark.parametrize("name", ["f12.png", "f40.png"])
+def test_the_tune_group_reads_chauchaus_serif_tuning_line(name: str) -> None:
+    """WP6: the 'tune' glyph group (gp8tab/resources/glyphs/tune.npz) reads the harvested intro-card line, whose
+    touching serif letters the meta group reads as 'Tm1e do. 112 smp' / '.edo. 1n = o o'."""
+    line, h = _tune_line(name)
+    phrase = annotations.tuning_phrase(line, h)
+    assert phrase is not None and phrase[0] == "Tune down 1/2 step"
+    assert annotations.tuning_shift(phrase[0]) == -1
+
+
+def test_a_tuning_line_without_its_amount_is_no_phrase() -> None:
+    """WP6: direction and amount must both be read - the same line with "1/2" blanked out decodes to nothing (the
+    notice-only path stays for it)."""
+    line, h = _tune_line("f40.png")
+    fits = {p: spans for p, _, spans in annotations.phrase_fits(line, h)}
+    spans = fits["Tune down 1/2 step"]
+    blank = line.copy()
+    blank[:, spans[8][0]:spans[10][1]] = 0                      # letters 9-11 are '1', '/', '2'
+    assert annotations.tuning_phrase(blank, h) is None
+
+
+def test_a_tuning_phrase_inside_a_longer_text_is_no_phrase() -> None:
+    """cr-final M2: a phrase must fill its whole run of ink - "1/2 step down" built from chauchau's own letters is
+    read, the same with a '1' and a word space in front ("1 1/2 step down", 1.5 steps) is not: it keeps the
+    notice-only path instead of being written as a half step."""
+    line, h = _tune_line("f40.png")
+    spans = {p: spans for p, _, spans in annotations.phrase_fits(line, h)}["Tune down 1/2 step"]
+    space = line[:, spans[3][1]:spans[4][0]]                    # the blank between 'Tune' and 'down'
+    one = line[:, spans[8][0]:spans[8][1]]
+    amount = line[:, spans[8][0]:spans[-1][1]]                  # '1/2 step'
+    down = line[:, spans[4][0]:spans[7][1]]
+    phrase = np.hstack([amount, space, down])
+    assert annotations.tuning_phrase(phrase, h)[0] == "1/2 step down"
+    assert annotations.tuning_phrase(np.hstack([one, space, phrase]), h) is None
+
+
+@pytest.mark.skipif(not CHAUCHAU.exists(), reason="chauchau video not found")
+def test_chauchaus_intro_card_gives_a_half_step_down_on_a_held_out_frame() -> None:
+    """WP6: read_meta on an intro-card frame not used for harvesting (frame 24; harvested: 12, 40) sets the shift and
+    keeps tempo 115."""
+    cap = cv2.VideoCapture(str(CHAUCHAU))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 24)
+    ok, frame = cap.read()
+    cap.release()
+    assert ok
+    meta = annotations.read_meta([frame], SimpleNamespace(polarity="light", s=20.75), [[]])
+    assert (meta.tuning_text, meta.tuning, meta.tempo) == (True, -1, 115.0)
+    assert "Tune down 1/2 step" in meta.evidence
+
+
+def _fermata_page(dot: bool = True, opening_down: bool = True) -> tuple[np.ndarray, staff.System]:
+    """A TAB (s = 20, top line y = 200) with a 36 x 19 px arc 30 px above it at x 500 (a dot under its middle when
+    `dot`; `opening_down` False draws it upside down, like a tie under a note)."""
+    mask = np.zeros((400, 1000), np.uint8)
+    for k in range(6):
+        mask[200 + 20 * k:202 + 20 * k, 50:950] = 1
+    angles = (180, 360) if opening_down else (0, 180)
+    cv2.ellipse(mask, (500, 170 if opening_down else 152), (17, 17), 0, *angles, 1, 4)
+    if dot:
+        cv2.circle(mask, (500, 165), 3, 1, -1)
+    sy = staff.System([200.5 + 20 * k for k in range(6)], 20.0, 50, 950, [(50, 950)], None, [(48, 50), (950, 952)], [1])
+    return mask.astype(bool), sy
+
+
+def test_a_fermata_over_the_tab_marks_the_event_under_it(caplog) -> None:
+    """WP8 (chauchau bar 120): an arc opening downward with a dot under it, above the top line, sets `fermata` on the
+    event under it only; with no event under it, a [note] WARNING."""
+    mask, sy = _fermata_page()
+    page = SimpleNamespace(index=0, t0=0.0, systems=[sy])
+    events = [recognize.RawEvent(x, "notes", []) for x in (420.0, 503.0, 580.0)]
+    annotations.read_fermatas(mask, page, sy, events)
+    assert [e.fermata for e in events] == [False, True, False]
+    lone = [recognize.RawEvent(700.0, "notes", [])]
+    with caplog.at_level(logging.WARNING, logger="gp8tab.annotations"):
+        annotations.read_fermatas(mask, page, sy, lone)
+    assert not lone[0].fermata and any("[note] fermata with no note or rest" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("dot, opening_down", [(False, True), (True, False)])
+def test_an_arc_without_a_dot_or_opening_upward_is_no_fermata(dot: bool, opening_down: bool) -> None:
+    """WP8 guards: a tie / pull-off arc (no dot) and an upward-opening arc with a dot are not fermatas."""
+    mask, sy = _fermata_page(dot, opening_down)
+    events = [recognize.RawEvent(503.0, "notes", [])]
+    annotations.read_fermatas(mask, SimpleNamespace(index=0, t0=0.0, systems=[sy]), sy, events)
+    assert not events[0].fermata
+
+
+def _hopo_page(letter: str | None, monkeypatch) -> tuple[np.ndarray, staff.System, SimpleNamespace]:
+    """A TAB (s = 20, top line y = 200) with a 36 x 14 px arc 14 px above it from x 480 to 516 and, when `letter`, a
+    letter-sized block 37 px above it that top_labels reads as that letter (the chord group's reject labels 'H' / 'P';
+    forced, as the real glyph crops are not part of the test)."""
+    mask = np.zeros((400, 1000), np.uint8)
+    for k in range(6):
+        mask[200 + 20 * k:202 + 20 * k, 50:950] = 1
+    cv2.ellipse(mask, (498, 186), (18, 14), 0, 180, 360, 1, 2)
+    if letter:
+        mask[150:164, 493:503] = 1
+    real = annotations.top_labels
+
+    def labels(crop, group):
+        if group == "chord" and crop.shape == (14, 10):
+            return [(letter, 0.9), ("F", 0.5)], True
+        return real(crop, group)
+
+    monkeypatch.setattr(annotations, "top_labels", labels)
+    sy = staff.System([200.5 + 20 * k for k in range(6)], 20.0, 50, 950, [(50, 950)], None, [(48, 50), (950, 952)], [1])
+    return mask.astype(bool), sy, SimpleNamespace(index=0, t0=0.0, systems=[sy])
+
+
+def _hopo_events(a: tuple[int, ...], b: tuple[int, ...], strings=(5,)) -> list:
+    return [recognize.RawEvent(x, "notes", [recognize.RawNote(st, f, False, False, None) for st, f in zip(strings, frets)])
+            for x, frets in ((440.0, (3,) * len(strings)), (481.0, a), (515.0, b), (560.0, (3,) * len(strings)))]
+
+
+@pytest.mark.parametrize("letter, frets", [("P", (19, 15)), ("H", (5, 7))])
+def test_a_letter_over_an_arc_joins_its_two_notes(letter: str, frets: tuple[int, int], monkeypatch) -> None:
+    """WP8 (chauchau bars 80/84: 'P' over 19-15): HopoOrigin on the first note, HopoDestination on the second; a
+    hammer-on the same way ('H' over rising frets; no real sample)."""
+    mask, sy, page = _hopo_page(letter, monkeypatch)
+    events = _hopo_events((frets[0],), (frets[1],))
+    annotations.read_hopos(mask, page, sy, events)
+    assert [(e.notes[0].hopo_origin, e.notes[0].hopo_dest) for e in events] == [
+        (False, False), (True, False), (False, True), (False, False)]
+
+
+def test_the_late_frame_does_not_read_h_and_p_arcs(monkeypatch) -> None:
+    """cr-gp8 m1: the late-frame pass annotates shallow copies that share the original RawNotes, so a read_hopos there
+    could set hopo flags from a reading that is then discarded; only the page's own frame reads H / P arcs."""
+    img = _staff_page(text="Am")
+    page = _page(img, "dark", late_image=img.copy())
+    seen = []
+    monkeypatch.setattr(annotations, "read_hopos", lambda mask, *a, **k: seen.append(mask))
+    annotations.annotate_page(page, [[]], "dark", fps=24.0)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("hopos", [True, False])
+def test_tape_mode_leaves_h_and_p_arcs_unconverted(hopos: bool, monkeypatch) -> None:
+    """WP8: annotate reads H / P arcs only with hopos (the pipeline passes not scan.tape): in tape mode the technique
+    letters stay the one 'not converted' notice the README describes."""
+    mask, sy, page = _hopo_page("P", monkeypatch)
+    monkeypatch.setattr(annotations, "_page_text", lambda *a, **k: mask)
+    monkeypatch.setattr(annotations, "_chord_read", lambda *a, **k: ([], None))
+    events = _hopo_events((19,), (15,))
+    annotations.annotate(page, sy, events, "light", hopos=hopos)
+    assert events[1].notes[0].hopo_origin is hopos and events[2].notes[0].hopo_dest is hopos
+
+
+@pytest.mark.parametrize("letter, frets, strings, message", [
+    ("P", (5, 7), (5,), "'P' over frets 5 -> 7 on string 5 (the letter does not fit the frets)"),
+    (None, (5, 7), (5,), "arc between frets 5 and 7 on string 5 without H or P"),
+    ("P", (9, 7), (4, 5), "the notes at its ends share 2 strings")])
+def test_an_arc_that_cannot_be_a_hammer_on_or_pull_off_is_warned(letter, frets, strings, message, monkeypatch,
+                                                                  caplog) -> None:
+    """WP8 guards: the letter must fit the fret direction, an arc without a letter between different frets is not
+    guessed (slur / legato slide?), and the two notes must share exactly one string - each a [note] WARNING."""
+    mask, sy, page = _hopo_page(letter, monkeypatch)
+    events = _hopo_events((frets[0],) * len(strings), (frets[1],) * len(strings), strings)
+    with caplog.at_level(logging.WARNING, logger="gp8tab.annotations"):
+        annotations.read_hopos(mask, page, sy, events)
+    assert not any(n.hopo_origin or n.hopo_dest for e in events for n in e.notes)
+    assert any(message in r.getMessage() and "[note]" in r.getMessage() for r in caplog.records), caplog.text
+
+
+def test_fermata_and_arc_warnings_on_a_lower_system_name_it(monkeypatch, caplog) -> None:
+    """cr-final m2: the [note] WARNINGs of read_fermatas / read_hopos carry the system (where(..., system)), so
+    'Notes to check' lists them under the bar of that system, not of the page's first."""
+    mask, sy, page = _hopo_page(None, monkeypatch)
+    page.systems = [SimpleNamespace(), sy]
+    with caplog.at_level(logging.WARNING, logger="gp8tab.annotations"):
+        annotations.read_hopos(mask, page, sy, _hopo_events((5,), (7,)))
+        fmask, fsy = _fermata_page()
+        annotations.read_fermatas(fmask, SimpleNamespace(index=0, t0=0.0, systems=[SimpleNamespace(), fsy]), fsy,
+                                  [recognize.RawEvent(700.0, "notes", [])])
+    notes = [r.getMessage() for r in caplog.records if "[note]" in r.getMessage()]
+    assert len(notes) == 2 and all(m.startswith("page 1 @ 00:00.0, system 2, x=") for m in notes), notes
 
 
 def test_split_tempo_outside_the_range_is_warned(monkeypatch, caplog: pytest.LogCaptureFixture) -> None:

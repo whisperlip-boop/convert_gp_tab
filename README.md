@@ -45,24 +45,36 @@ distributed.
 
 ## What is converted
 
-- Fret numbers on the six strings, including two-digit frets, muted notes (X) and ties written as `(n)`.
+- Fret numbers on the six strings, including two-digit frets, muted notes (X) and ties written as `(n)` (a tie reaches
+  back at most one barline to the same fret; an `(n)` that is not a tie, or that sits under a diamond notehead on a
+  standard staff, is written as a ghost note and listed to check).
 - Note durations from the rhythm marks under or over the TAB (stems, beams, flags, dots, rests, strum slashes);
   without them, from a standard (5-line) staff above the TAB when there is one, else from the spacing of the notes
   (estimated, and reported).
-- Chord names above the TAB and pick-stroke marks (down / up).
+- Chord names above the TAB and pick-stroke marks (down / up); a strum arrow drawn in the TAB beside a chord
+  (written as a brush stroke; an unclear one is listed to check). The arrow was checked on one downward arrow in
+  one video; upward arrows are tested only on synthetic images.
 - Time signatures printed on the TAB, tempo and capo written in the video's text, page repeats shown by the video.
 - Videos that scroll the TAB sideways (a "tape" with a playback cursor): each still view is read, and the bars are
   joined by their positions on the tape (tape mode). A bar seen whole in two views is read twice and the readings are
   compared. Without a typed or printed tempo, the tempo is estimated from the cursor's speed (reported).
 - Notes drawn inside a ring (long notes) by the ring rules.
+- A slide into a note ('/' before the fret), hammer-ons and pull-offs marked with H or P over an arc (not in tape
+  mode), fermatas over and hairpins under the TAB. Checked on one video (slides from below, pull-offs, crescendos,
+  one fermata on a bar's first beat); slides from above, hammer-ons and decrescendos are tested only on synthetic
+  images. A hairpin continued onto the next system, or a hammer-on / pull-off the rhythm cannot keep as a pair, is
+  listed to check, not converted.
 
 ## What is not converted
 
-- Slides, hammer-ons, pull-offs, bends, harmonics (written as plain notes), vibrato, accents, ties drawn as arcs.
+- Slides between two notes or out of a note, arcs without H or P (listed to check), bends, harmonics (written as
+  plain notes; one printed as `(n)` becomes a ghost note), vibrato, accents, ties drawn as arcs.
 - Section markers, repeat signs, voltas, D.S., segno and coda: pages are converted in the order the video shows them.
-- Lyrics, dynamics, fermatas, swing or triplet feel, tuplets (warned), multiple voices (merged).
-- Tunings other than standard (a tuning text is reported; standard tuning is written), tempo or capo changes
-  within a song (warned), coloured highlights, more than one track.
+- Lyrics, dynamic letters (p, f), swing or triplet feel, tuplets (warned), multiple voices (merged).
+- Tunings other than standard. "Tune down 1/2 step" (and the same half-step-down phrases) is written as that
+  tuning only when the whole phrase is recognised (checked on one video's lettering); otherwise, and for any other
+  tuning text, a notice is shown and standard tuning is written. Tempo or capo changes within a song (warned),
+  coloured highlights, more than one track.
 - Videos with only short TAB excerpts are refused with a message. Staves filmed at an angle (camera footage of
   paper) are not supported.
 - In videos that scroll the TAB sideways: technique letters (H, P), accents and arrows above the TAB are reported
@@ -86,3 +98,5 @@ distributed.
   than 1.5 GB of free memory.
 - When a page is shown for much less time than its bars take (the video jumps over part of it), every printed bar is
   still written and the page is listed under "Notes to check".
+- On the later plays of a repeated page whose chord or stroke text changes, a parenthesised fret under a diamond
+  notehead that follows the same fret is written as a tie, not as a ghost note.

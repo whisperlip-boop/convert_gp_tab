@@ -468,11 +468,12 @@ def _raw_page(index: int, notes: list[tuple[int, int, bool]]) -> tuple[SimpleNam
 
 
 def test_tie_to_a_different_fret_is_cleared_with_a_located_warning(caplog: pytest.LogCaptureFixture) -> None:
-    """§4.6 + minor: the WARNING names page and x; the parenthesised note becomes a plain note."""
+    """§4.6 + minor: the WARNING names page and x; the parenthesised note becomes a ghost note (interstellar WP4)."""
     pages = [_raw_page(0, [(3, 5, False), (3, 7, True)])]
     with caplog.at_level(logging.WARNING, logger="gp8tab.pipeline"):
         pipeline.check_ties(pages, 1.0)
     assert not pages[0][1][0].events[1].notes[0].tie_dest
+    assert [e.notes[0].ghost for e in pages[0][1][0].events] == [False, True]
     assert any(re.search(r"page 1 @ .*string 3, x=200", r.getMessage()) for r in caplog.records)
 
 
@@ -480,7 +481,7 @@ def test_tie_does_not_link_across_a_skipped_page(caplog: pytest.LogCaptureFixtur
     pages = [_raw_page(0, [(3, 5, False)]), _raw_page(2, [(3, 5, True)])]   # page 1 had no staff and was skipped
     with caplog.at_level(logging.WARNING, logger="gp8tab.pipeline"):
         pipeline.check_ties(pages, 1.0)
-    assert not pages[1][1][0].events[0].notes[0].tie_dest
+    assert not pages[1][1][0].events[0].notes[0].tie_dest and pages[1][1][0].events[0].notes[0].ghost
     assert any("page 3 @" in r.getMessage() for r in caplog.records)
 
 

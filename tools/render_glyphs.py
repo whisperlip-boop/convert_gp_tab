@@ -77,6 +77,8 @@ GROUP_TEXT: dict[str, dict[str, str | tuple[str, ...]]] = {
     "stroke": {"down": ("⊓", "Π", "\U0001D1AA"), "up": ("V", "∨", "\U0001D1AB")},
     # engraved time-signature digits (lead, WP6 Q4): bold serif faces, see GROUP_FONTS
     "meter": {d: d for d in "0123456789"},
+    # tuning phrases (WP6 fix): only the characters of the phrases annotations.TUNING_PHRASES decodes
+    "tune": {**{c: c for c in "TunedowstpHhalfEig12"}, "slash": "/", "b": ("b", "♭")},
 }
 
 # Groups drawn from their own fonts instead of FONTS (music symbols exist only in Segoe UI Symbol on Windows).
@@ -84,6 +86,8 @@ GROUP_FONTS: dict[str, dict[str, tuple[str, ...]]] = {
     "rest": {"Segoe UI Symbol": ("seguisym.ttf",)},
     "stroke": {"Segoe UI Symbol": ("seguisym.ttf",), "Arial": ("arial.ttf", "arialbd.ttf"),
                "Segoe UI": ("segoeui.ttf", "segoeuib.ttf")},
+    "tune": {"Times New Roman": ("times.ttf", "timesbd.ttf"), "Georgia": ("georgia.ttf",), "Arial": ("arial.ttf",),
+             "Segoe UI": ("segoeui.ttf",), "Segoe UI Symbol": ("seguisym.ttf",)},
     "meter": {"Times New Roman": ("timesbd.ttf",), "Georgia": ("georgiab.ttf",), "Century": ("CENTURY.TTF",),
               "Bookman Old Style": ("BOOKOSB.TTF",), "Cambria": ("cambriab.ttf",), "Constantia": ("constanb.ttf",),
               "Palatino Linotype": ("palab.ttf",), "Garamond": ("GARABD.TTF",)},

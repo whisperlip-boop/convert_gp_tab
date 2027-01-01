@@ -63,6 +63,11 @@ class RawNote:
     match: glyphs.Match         # weakest glyph of the token
     uncertain: bool = False     # a doubt beyond the glyph match (two-digit reading), warned where it was decided
     ringed: bool = False        # drawn inside a ring: a long note (architecture §4.3 rule 12)
+    ghost: bool = False         # parenthesised but not a tie (pipeline.check_ties): written as a ghost note
+    head: str = ""              # staff head over a parenthesised fret: "diamond" | "unsure" | "" (stems.mark_heads)
+    hopo_origin: bool = False   # first note of a hammer-on / pull-off (annotations.read_hopos)
+    hopo_dest: bool = False     # ... its second note
+    slide: int = 0              # GP8 Slide flags: 16 = slide in from below, 32 = from above (stems.read_slides)
 
 
 @dataclass
@@ -87,6 +92,9 @@ class RawEvent:
     mark: RhythmMark | None = None
     length: int | None = None   # resolved duration in 16ths (rhythm.to_bars)
     extent: tuple[float, float] | None = None   # x range of a wide head (hollow strum slash), None = a column at x
+    brush: str | None = None    # strum arrow drawn in the staff beside the chord: "down" | "up" (stems.strum_arrows)
+    fermata: bool = False       # a fermata over it (annotations.read_fermatas)
+    hairpin: str | None = None  # "Crescendo" | "Decrescendo": under a hairpin (stems.read_hairpins)
 
     @property
     def ringed(self) -> bool:

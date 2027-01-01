@@ -340,3 +340,60 @@ NOTE_HEAD_GAP_S = 0.15          # ... contiguous from the stem (a dot after a ga
 NOTE_HEAD_ROWS_S = 0.35         # ... in the rows this close to the stem end
 NOTE_COLUMN_S = 0.8             # a head belongs to the TAB event within this of its x
 
+# --- Diamond noteheads over a parenthesised fret (WP5, harmonics printed "(n)"): head shape in the staff's spacing sn
+SHAPE_RUN_S = 1.5               # vertical runs (stems) and horizontal runs (staff/ledger lines) this long are removed
+SHAPE_HALF_S = 0.8              # the head blob is looked for within this above/below the head centre
+SHAPE_ENDS = 0.2                # pointedness: mean height of the outer 20 % columns (left + right) / head height
+SHAPE_SIZE_S = ((0.9, 1.6), (0.6, 1.3))  # a head's (width, height) range (interstellar diamonds 1.2 x 0.8-1.1)
+DIAMOND_MAX = 0.45              # pointedness <= this: a diamond (interstellar heads: diamonds 0.33-0.41, ovals >= 0.56)
+OVAL_MIN = 0.52                 # pointedness >= this: not a diamond; between the two: unsure ([note] WARNING)
+
+# --- Tuning phrase re-read with the 'tune' glyph group (WP6; chauchau "Tune down 1/2 step"), in line heights h
+TUNE_MIN_BOXES = 5              # a text line with at least this many components is tried
+TUNE_CLUSTER_GAP = 2.0          # a blank of this x h ends a phrase candidate (the title beside chauchau's tuning block)
+TUNE_CHAR_W = (0.2, 1.8)        # a character's ink is this wide ('l' .. 'w', touching serif letters are cut apart)
+TUNE_SPACE = 2.0                # ... with at most this much blank inside its span (a word space)
+TUNE_MEAN_MIN = 0.75            # accepted: mean expected-letter score >= this (chauchau held-out frames 0.91-0.96,
+TUNE_CHAR_MIN = 0.5             # ... letters >= 0.71) and every letter >= this; chauchau's other lines <= 0.62 / 0.38
+TUNE_EDGE = 0.3                 # a phrase's first / last letter is within this x h of its run's ends (cr-final M2)
+
+# --- Fermata above the TAB (WP8; chauchau bar 120: an arc with a dot under it, one 1.69 x 0.92 s text box), in s
+FERMATA_REACH_S = 4.0           # looked for within this above the top line
+FERMATA_W_S = (1.2, 2.4)        # box width range
+FERMATA_H_S = (0.6, 1.3)        # box height range
+FERMATA_DOT_S = 0.45            # the dot is at most this wide and tall, centred within FERMATA_DOT_X of the box width
+FERMATA_DOT_X = 0.15
+FERMATA_X_S = 1.0               # the event it holds is within this of its centre (chauchau 0.0 s)
+
+# --- Hairpin below the TAB (WP8; chauchau bars 16/40/56: one 18.8 x 1.5 s component 3.2 s under the bottom line), in s
+HAIRPIN_REACH_S = 6.0           # looked for within this below the bottom line
+HAIRPIN_W_S = 4.0               # at least this long (an accent '>' is about 1 s)
+HAIRPIN_H_S = (0.5, 2.5)        # its opening is this tall
+HAIRPIN_FIT_PX = 1.5            # each of its two lines is straight: rms distance from a fitted line <= this (ties curve)
+HAIRPIN_TIP = 0.35              # the closed end is at most this x the opening tall (the lines meet)
+HAIRPIN_PAD_S = 0.5             # the events within its x extent +- this get it
+HAIRPIN_OPEN = 0.8              # two straight lines that diverge to this at the narrow end: a hairpin part (warned)
+HAIRPIN_LINE_S = 0.25           # ... each at most this thick (a beam is thicker)
+
+# --- Hammer-on / pull-off above the TAB (WP8; chauchau bars 80/84: 'P' 1.8 s above the top line over a 1.7 x 0.7 s arc)
+HOPO_REACH_S = 3.5              # letter and arc lie within this above the top line
+HOPO_ARC_W_S = (0.8, 3.5)       # arc width range
+HOPO_ARC_H_S = (0.25, 1.0)      # arc height range
+HOPO_LETTER_GAP_S = 1.5         # the letter's bottom is within this above the arc's top, centred within ...
+HOPO_LETTER_X_S = 0.6           # ... this of the arc's centre
+HOPO_END_S = 0.8                # each arc end is within this of the note it joins
+
+# --- Slide into a note (WP8; chauchau: a 0.8 x 0.8 s '/' 1.1 s left of the fret it slides into), in s
+SLIDE_LEN_S = (0.5, 1.6)        # the stroke is this long
+SLIDE_ANGLE = (25.0, 70.0)      # ... at this angle to the line (degrees; a fret digit is no straight stroke)
+SLIDE_FIT_S = 0.12              # ... and straight: rms distance of its ink from the fitted line <= this
+SLIDE_X_S = 1.5                 # the note it slides into is within this right of it, on the nearest string
+
+# --- Strum / arpeggio arrow drawn inside the TAB staff (WP7, chauchau bar 120), in the TAB's string spacing s
+ARROW_STRINGS = 4               # its line crosses at least this many string lines (3 gaps; a '1' or a tie is shorter)
+ARROW_OUT_S = 1.2               # ... ends within this of the outer lines (a stem runs on below: chauchau 2+ s)
+ARROW_LEAVE_S = 0.2             # ... and passes the top or bottom line by at least this at one end (a barline does not)
+ARROW_HEAD_S = 1.2              # the head is looked for in the rows this close to an end (chauchau head 0.75 s tall)
+ARROW_HEAD_W_S = (0.45, 1.0)    # a head row is this wide (chauchau 0.67 s; a beam or a digit touching it is wider)
+ARROW_X_S = 1.5                 # the chord it strums starts within this to its right (chauchau 0.8 s)
+

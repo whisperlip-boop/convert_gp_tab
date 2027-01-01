@@ -591,7 +591,8 @@ def _beats(raw: RawBar, plan: _Plan, meter: tuple[int, int], span: int, where: s
         first: dict[int, object] = {}
         for x in sounding:                       # one note per string at an onset
             first.setdefault(x.string, x)
-        notes = [Note(x.string, x.fret, dead=x.dead, tie_dest=x.tie_dest) for x in first.values()]
+        notes = [Note(x.string, x.fret, dead=x.dead, tie_dest=x.tie_dest, ghost=x.ghost, hopo_origin=x.hopo_origin,
+                      hopo_dest=x.hopo_dest, slide=x.slide) for x in first.values()]
         left, prev = n, None
         while left > 0:
             k = min(onset // bar_len, span - 1)
@@ -602,9 +603,17 @@ def _beats(raw: RawBar, plan: _Plan, meter: tuple[int, int], span: int, where: s
                     x.tie_origin = True
                 notes = [Note(x.string, x.fret, dead=x.dead, tie_dest=True) for x in notes]
             beats = _split(notes, part)
+            if e is not None and e.kind == "slash" and notes:   # every part of a strum slash stays a slash
+                for b in beats:
+                    b.slashed = True
+            if e is not None and e.hairpin:         # GP8 marks every beat under a hairpin, tied parts too
+                for b in beats:
+                    b.hairpin = e.hairpin
             if e is not None and id(e) not in first_beat:
                 first_beat[id(e)] = beats[0]
                 beats[0].stroke = e.stroke
+                beats[0].brush = e.brush
+                beats[0].fermata = e.fermata
             bars[k] += beats
             prev, onset, left = beats, onset + part, left - part
             notes = beats[-1].notes

@@ -813,12 +813,13 @@ def read_strokes(page, system: staff.System, events: list, polarity: str | None 
 
 def annotate(page, system: staff.System, events: list, polarity: str | None = None,
              image: np.ndarray | None = None, scale: float = 1.0, style: StrokeStyle | None = None,
-             cut: list | None = None) -> list[Chord]:
+             cut: list | None = None, hopos: bool = True) -> list[Chord]:
     """read_chords and read_strokes of one system on one text mask (chord characters are never strokes).
 
     Args:
         cut: Receives (x of the first unread mark, count) when the system's chord line is clipped by the frame top;
             the caller reports it (WP7: one notice per video). Logged at INFO here.
+        hopos: Read H / P arcs (read_hopos); off in tape mode, whose technique letters stay one notice (README).
 
     Returns:
         The system's chord names; the events' `stroke` is set from marks of `style`.
@@ -831,7 +832,126 @@ def annotate(page, system: staff.System, events: list, polarity: str | None = No
         if cut is not None:
             cut.append(row)
     _strokes(mask, page, system, events, scale, [b for _, boxes in chords for b in boxes], style)
+    read_fermatas(mask, page, system, events, scale)
+    if hopos:
+        read_hopos(mask, page, system, events, scale)
     return [c for c, _ in chords]
+
+
+def read_fermatas(mask: np.ndarray, page, system: staff.System, events: list, scale: float = 1.0) -> None:
+    """Fermatas over the TAB (WP8) onto the event under them (RawEvent.fermata): a text component within
+    FERMATA_REACH_S above the top line, FERMATA_W_S x FERMATA_H_S in size, holding exactly an arc and a dot - the arc
+    spans the box and, in its lower third, has ink only at its two ends (it opens downward); the dot is at most
+    FERMATA_DOT_S, centred within FERMATA_DOT_X of the width, below the arc's top. A tie or pull-off arc has no dot,
+    a letter no such arc. A fermata with no event within FERMATA_X_S is a [note] WARNING."""
+    s = system.s
+    top = system.string_y[0]
+    for b in components(mask, s):
+        if not (top - layout.FERMATA_REACH_S * s <= b.y and b.y1 <= top
+                and layout.FERMATA_W_S[0] * s <= b.w <= layout.FERMATA_W_S[1] * s
+                and layout.FERMATA_H_S[0] * s <= b.h <= layout.FERMATA_H_S[1] * s
+                and system.x0 <= b.x and b.x1 <= system.x1 and _fermata_shape(mask[b.y:b.y1, b.x:b.x1], s)):
+            continue
+        x = b.x + b.w / 2
+        at = where(page.index, page.t0, x, None, scale, _system_no(page, system))
+        near = [e for e in events if abs(e.x - x) <= layout.FERMATA_X_S * s]
+        if not near:
+            log.warning("%s: [note] fermata with no note or rest under it; not converted", at)
+            continue
+        event = min(near, key=lambda e: abs(e.x - x))
+        event.fermata = True
+        log.info("%s: fermata over the event at x=%.0f", at, event.x)
+
+
+def read_hopos(mask: np.ndarray, page, system: staff.System, events: list, scale: float = 1.0) -> None:
+    """Hammer-ons / pull-offs above the TAB (WP8) onto the two notes they join (RawNote.hopo_origin / hopo_dest):
+    an arc (HOPO_ARC_W_S x HOPO_ARC_H_S, opening downward) within HOPO_REACH_S above the top line, under a confident
+    'H' or 'P' (chord-group reject label) centred over it. Its ends lie within HOPO_END_S of two note events that
+    share exactly one string; 'P' needs the second fret lower, 'H' higher. Anything else is a [note] WARNING and not
+    converted; an arc with no letter over it between different frets is not written either (it may be a slur or a
+    legato slide): a [note] WARNING."""
+    s = system.s
+    top = system.string_y[0]
+    boxes = [b for b in components(mask, s) if top - layout.HOPO_REACH_S * s <= b.y and b.y1 <= top
+             and system.x0 <= b.x and b.x1 <= system.x1]
+    letters = []
+    for b in boxes:
+        labels, sure = top_labels(mask[b.y:b.y1, b.x:b.x1].astype(np.uint8), "chord")
+        if sure and labels[0][0] in ("H", "P"):
+            letters.append((b, labels[0][0]))
+    notes = sorted((e for e in events if e.kind == "notes" and e.notes), key=lambda e: e.x)
+    for b in boxes:
+        if not (layout.HOPO_ARC_W_S[0] * s <= b.w <= layout.HOPO_ARC_W_S[1] * s
+                and layout.HOPO_ARC_H_S[0] * s <= b.h <= layout.HOPO_ARC_H_S[1] * s
+                and _arc_down(mask[b.y:b.y1, b.x:b.x1])):
+            continue
+        at = where(page.index, page.t0, b.x + b.w / 2, None, scale, _system_no(page, system))
+        over = [(lb, t) for lb, t in letters if abs(lb.x + lb.w / 2 - (b.x + b.w / 2)) <= layout.HOPO_LETTER_X_S * s
+                and 0 <= b.y - lb.y1 <= layout.HOPO_LETTER_GAP_S * s]
+        left = [e for e in notes if abs(e.x - b.x) <= layout.HOPO_END_S * s]
+        right = [e for e in notes if abs(e.x - b.x1) <= layout.HOPO_END_S * s]
+        if not left or not right:
+            if over:
+                log.warning("%s: [note] '%s' arc without a note at each end; not converted", at, over[0][1])
+            continue
+        a, z = min(left, key=lambda e: abs(e.x - b.x)), min(right, key=lambda e: abs(e.x - b.x1))
+        common = {n.string for n in a.notes} & {n.string for n in z.notes}
+        if a is z or len(common) != 1:
+            if over:
+                log.warning("%s: [note] '%s' arc: the notes at its ends share %d strings; not converted", at,
+                            over[0][1], len(common))
+            continue
+        string = common.pop()
+        origin = next(n for n in a.notes if n.string == string)
+        dest = next(n for n in z.notes if n.string == string)
+        if not over:
+            if origin.fret != dest.fret:
+                log.warning("%s: [note] arc between frets %d and %d on string %d without H or P; not converted", at,
+                            origin.fret, dest.fret, string)
+            continue
+        letter = over[0][1]
+        if (letter == "P") != (dest.fret < origin.fret) or dest.fret == origin.fret:
+            log.warning("%s: [note] '%s' over frets %d -> %d on string %d (the letter does not fit the frets); not "
+                        "converted", at, letter, origin.fret, dest.fret, string)
+            continue
+        origin.hopo_origin = dest.hopo_dest = True
+        log.info("%s: %s %d -> %d on string %d", at, "pull-off" if letter == "P" else "hammer-on", origin.fret,
+                 dest.fret, string)
+
+
+def _system_no(page, system: staff.System) -> int:
+    """The system's index on its page, for where(): 'Notes to check' finds the bar by it (cr-final m2)."""
+    return next((k for k, sy in enumerate(page.systems) if sy is system), 0)
+
+
+def _arc_down(crop: np.ndarray) -> bool:
+    """One stroke spanning the box that opens downward: in its lower third, ink only near its two ends."""
+    n, labels, _, _ = cv2.connectedComponentsWithStats(crop.astype(np.uint8), connectivity=8)
+    if n != 2:
+        return False
+    h, w = crop.shape
+    low = labels[h - max(1, h // 3):, :] == 1
+    return (not low[:, int(0.25 * w):int(np.ceil(0.75 * w))].any() and low[:, :int(0.25 * w)].any()
+            and low[:, int(np.ceil(0.75 * w)):].any())
+
+
+def _fermata_shape(crop: np.ndarray, s: float) -> bool:
+    """An arc opening downward with a dot under its middle (read_fermatas)."""
+    n, labels, st, _ = cv2.connectedComponentsWithStats(crop.astype(np.uint8), connectivity=8)
+    parts = sorted(range(1, n), key=lambda k: -st[k, 4])
+    if len(parts) != 2:
+        return False
+    arc, dot = parts
+    h, w = crop.shape
+    ax, ay, aw, ah = st[arc, :4]
+    dx, dy, dw, dh = st[dot, :4]
+    if aw < 0.9 * w or ay > 0 or max(dw, dh) > layout.FERMATA_DOT_S * s:
+        return False
+    if abs(dx + dw / 2 - w / 2) > layout.FERMATA_DOT_X * w or dy + dh / 2 < h / 3:
+        return False
+    low = labels[h - max(1, h // 3):, :] == arc
+    middle = low[:, int(0.25 * w):int(np.ceil(0.75 * w))]
+    return not middle.any() and low[:, :int(0.25 * w)].any() and low[:, int(np.ceil(0.75 * w)):].any()
 
 
 @dataclass
@@ -845,7 +965,7 @@ class PageAnnotations:
 
 
 def annotate_page(page, events: list[list], polarity: str, fps: float, scale: float = 1.0,
-                  style: StrokeStyle | None = None) -> PageAnnotations:
+                  style: StrokeStyle | None = None, hopos: bool = True) -> PageAnnotations:
     """Annotations of every system of a page (sets the events' `stroke` from page.image). With a text_change hint
     (ADR 0003 §10) page.late_image is read too, on copies of the events: equal readings are DEBUG only; different
     ones are returned as `late` (the pipeline uses them for the page's later repeats, or WARNs for a page played once).
@@ -857,9 +977,10 @@ def annotate_page(page, events: list[list], polarity: str, fps: float, scale: fl
         fps: Frame rate (time of the text change in the WARNING).
         scale: Working scale k (location text).
         style: The video's stroke style (stroke_style); None = no strokes.
+        hopos: As for annotate.
     """
     cut: list[tuple[float, int]] = []
-    chords = [annotate(page, sy, ev, polarity, scale=scale, style=style, cut=cut)
+    chords = [annotate(page, sy, ev, polarity, scale=scale, style=style, cut=cut, hopos=hopos)
               for sy, ev in zip(page.systems, events)]
     out = PageAnnotations(chords, [[e.stroke for e in ev] for ev in events],
                           clipped=[sum(c.clipped for c in cs) for cs in chords], cut=cut)
@@ -874,7 +995,8 @@ def annotate_page(page, events: list[list], polarity: str, fps: float, scale: fl
 
     log.addFilter(hold)             # the late frame's reports are made only when it reads differently (F-73a)
     try:
-        late_chords = [annotate(page, sy, ev, polarity, page.late_image, scale, style)
+        # the copies share the original RawNotes, and the notation does not change within a page: no H / P re-read
+        late_chords = [annotate(page, sy, ev, polarity, page.late_image, scale, style, hopos=False)
                        for sy, ev in zip(page.systems, copies)]
     finally:
         log.removeFilter(hold)
@@ -1062,6 +1184,112 @@ def _clef_width(mask: np.ndarray, a: int, b: int, ys: list[float], s: float) -> 
 CAPO_WORDS = ("capo",)
 TEMPO_WORDS = ("♩", "bpm", "tempo")
 TUNING_WORDS = ("tune", "tuning", "drop")
+# WP6: tuning texts that are one uniform shift of all six strings (spaces removed, lower case) -> semitones; the whole
+# text must be the phrase ("1 1/2 step down", "Drop D tuning, 1/2 step down" are other tunings; cr-final M2)
+TUNING_SHIFTS = ((re.compile(r"(tuning[:=]?)?(tuned?down(1/2|half)steps?|(1/2|half)steps?down|e(b|♭)tuning)"), -1),)
+
+
+def tuning_shift(text: str) -> int | None:
+    """The uniform shift a tuning text names ("Tune down 1/2 step" -> -1); None for any other tuning text."""
+    plain = "".join(text.lower().split())
+    return next((shift for pattern, shift in TUNING_SHIFTS if pattern.fullmatch(plain)), None)
+
+
+# WP6: the phrases the 'tune' group re-reads (direction and amount both in the phrase); characters -> tune labels
+# (no "Eb tuning": the group has no 'B' / 'D' to tell "Bb tuning" from it; the meta group's text still takes it)
+TUNING_PHRASES = ("Tune down 1/2 step", "Tuned down 1/2 step", "Tune down half step", "Tuned down half step",
+                  "Half step down", "1/2 step down")
+_TUNE_LABEL = {"/": "slash", "♭": "b"}
+
+
+def line_images(mask: np.ndarray, s: float) -> list[tuple[np.ndarray, float]]:
+    """The text lines of a text mask (lines_of, as _text_lines) of at least TUNE_MIN_BOXES components, each as its
+    own ink image (only its components' boxes) with its median component height."""
+    out = []
+    for line in sorted(lines_of(components(mask, s)), key=lambda line: min(b.y for b in line)):
+        if len(line) < layout.TUNE_MIN_BOXES:
+            continue
+        y0, y1, x0, x1 = min(b.y for b in line), max(b.y1 for b in line), min(b.x for b in line), max(b.x1 for b in line)
+        img = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        for b in line:
+            img[b.y - y0:b.y1 - y0, b.x - x0:b.x1 - x0] |= mask[b.y:b.y1, b.x:b.x1].astype(np.uint8)
+        out.append((img, float(np.median([b.h for b in line]))))
+    return out
+
+
+def tuning_phrase(img: np.ndarray, h: float) -> tuple[str, float] | None:
+    """A TUNING_PHRASES phrase read in a line image (line_images) with the 'tune' glyph group (phrase_fits).
+    Accepted when the mean letter score >= TUNE_MEAN_MIN and every letter >= TUNE_CHAR_MIN.
+
+    Returns:
+        (phrase, mean score) of the best accepted phrase, or None.
+    """
+    best: tuple[str, float] | None = None
+    for phrase, letters, _ in phrase_fits(img, h):
+        mean = float(np.mean(letters))
+        log.debug("tuning phrase '%s': mean %.2f, lowest letter %.2f", phrase, mean, min(letters))
+        if mean >= layout.TUNE_MEAN_MIN and min(letters) >= layout.TUNE_CHAR_MIN and (best is None or mean > best[1]):
+            best = (phrase, mean)
+    return best
+
+
+def phrase_fits(img: np.ndarray, h: float) -> list[tuple[str, list[float], list[tuple[int, int]]]]:
+    """Each TUNING_PHRASES phrase fitted to each run of ink of a line image without a blank of TUNE_CLUSTER_GAP x h:
+    the run is cut, at column minima, into the phrase's letters (spaces dropped; touching serif letters are cut
+    apart), the cut maximising the summed 'tune' score of the expected letters. The letters fill the run (first and
+    last within TUNE_EDGE x h of its ends): a phrase inside a longer text is another tuning (cr-final M2).
+
+    Returns:
+        (phrase, score of each letter, column span of each letter in img) per run and phrase that fits at all.
+    """
+    refs = glyphs.references("tune")
+    column = {label: k for k, label in enumerate(refs.labels)}
+    wants = {p: [column[_TUNE_LABEL.get(c, c)] for c in p if c != " "] for p in TUNING_PHRASES}
+    lo, hi = (w * h for w in layout.TUNE_CHAR_W)
+    cols = img.sum(axis=0)
+    inked = np.flatnonzero(cols)
+    out: list[tuple[str, list[float], list[tuple[int, int]]]] = []
+    if not inked.size:
+        return out
+    breaks = np.flatnonzero(np.diff(inked) > layout.TUNE_CLUSTER_GAP * h)
+    for a0, a1 in zip(np.r_[inked[0], inked[breaks + 1]], np.r_[inked[breaks] + 1, inked[-1] + 1]):
+        if not min(len(w) for w in wants.values()) * lo <= a1 - a0 <= max(len(w) for w in wants.values()) * hi:
+            continue
+        c = np.r_[cols[a0:a1], 0]
+        minima = {k for k in range(1, a1 - a0) if c[k] <= c[k - 1] and c[k] <= c[k + 1]}
+        # a run of equal minima (a blank, a serif joint) counts by its two ends, as in split()
+        cuts = [0] + sorted(k for k in minima if k - 1 not in minima or k + 1 not in minima) + [a1 - a0]
+        segs, vecs = {}, []
+        for i, a in enumerate(cuts):
+            for b in cuts[i + 1:]:
+                if b - a > hi + layout.TUNE_SPACE * h:
+                    break
+                part = img[:, a0 + a:a0 + b]
+                ys, xs = np.nonzero(part)
+                if xs.size and lo <= xs[-1] - xs.min() + 1 <= hi:
+                    segs[(a, b)] = len(vecs)
+                    vecs.append(glyphs.normalize(part[ys.min():ys.max() + 1, xs.min():xs.max() + 1]))
+        if not vecs:
+            continue
+        scores = glyphs.label_scores(np.stack(vecs), refs)
+        for phrase, want in wants.items():
+            # ends[c] = (sum, letter scores, spans) of the best cut of the letters so far ending at cut c
+            ends: dict[int, tuple[float, list[float], list[tuple[int, int]]]] = {
+                c0: (0.0, [], []) for c0 in cuts if c0 <= layout.TUNE_EDGE * h}
+            for label in want:
+                nxt: dict[int, tuple[float, list[float], list[tuple[int, int]]]] = {}
+                for (a, b), k in segs.items():
+                    if a in ends:
+                        v = float(scores[k, label])
+                        total = ends[a][0] + v
+                        if b not in nxt or total > nxt[b][0]:
+                            nxt[b] = (total, ends[a][1] + [v], ends[a][2] + [(a0 + a, a0 + b)])
+                ends = nxt
+            ends = {b: e for b, e in ends.items() if b >= a1 - a0 - layout.TUNE_EDGE * h}
+            if ends:
+                _, letters, spans = max(ends.values(), key=lambda e: e[0])
+                out.append((phrase, letters, spans))
+    return out
 
 
 @dataclass
@@ -1071,6 +1299,8 @@ class MetaText:
     tempo: float | None
     tuning_text: bool
     evidence: list[str]
+    tuning: int = 0             # the uniform shift the tuning text names (tuning_shift); 0 = standard written
+    tuning_line: str | None = None  # the tuning line the notice quotes: the one that gave `tuning`, else the first
 
 
 def stable_image(frames: list[np.ndarray], polarity: str) -> np.ndarray:
@@ -1262,15 +1492,19 @@ def read_meta(images: list[np.ndarray], profile, systems: list[list[staff.System
 
     Returns:
         Capo (1-12) and tempo (30-300) when their confident readings agree over the sources (images first, then
-        the runs; source k in the WARNINGs); a tuning line gives one WARNING (standard tuning is written).
+        the runs; source k in the WARNINGs); a tuning line gives one WARNING and, when it names a uniform shift
+        (tuning_shift, or a TUNING_PHRASES phrase re-read with the 'tune' group: tuning_phrase), the first such
+        shift; otherwise standard tuning is written.
     """
-    sources = [_text_lines(image, profile.polarity, profile.s, systems[k] if systems else [])
-               for k, image in enumerate(images)]
-    sources += [_text_lines(None, profile.polarity, profile.s, [], stable_mask(run, profile.polarity))
-                for run in segments or [] if run]
+    masks = [text_mask(ink.ink_mask(image, profile.polarity, profile.s), systems[k] if systems else [])
+             for k, image in enumerate(images)]
+    masks += [stable_mask(run, profile.polarity) for run in segments or [] if run]
+    sources = [_text_lines(None, profile.polarity, profile.s, [], mask) for mask in masks]
     capos: list[tuple[int, int, str]] = []
     tempos: list[tuple[int, int, str]] = []
     tuning = False
+    shift = 0
+    said: tuple[str, str] | None = None     # the tuning line the one WARNING names: the first, or the one with the shift
     evidence: list[str] = []
     for k, lines in enumerate(sources):
         for chars, crops, char_w in lines:
@@ -1298,15 +1532,33 @@ def read_meta(images: list[np.ndarray], profile, systems: list[list[staff.System
                     found = True
             if _find(chars, TUNING_WORDS) is not None:
                 found = True
-                if not tuning:
-                    log.warning("[text] tuning text found ('%s', %s); standard tuning written", text,
-                                where[k] if where and k < len(where) else f"source {k}")
+                named = tuning_shift(text)
+                if not tuning or named and not shift:
+                    said = (text, where[k] if where and k < len(where) else f"source {k}")
                 tuning = True
+                shift = shift or named or 0
             if found and text not in evidence:
                 evidence.append(text)
+        if not shift:       # WP6: serif tuning phrases the meta group cannot spell, re-read with the 'tune' group
+            for line, height in line_images(masks[k], profile.s):
+                phrase = tuning_phrase(line, height)
+                if phrase is None:
+                    continue
+                shift = tuning_shift(phrase[0]) or 0
+                said = (phrase[0], f"{where[k] if where and k < len(where) else f'source {k}'}; tuning letters, "
+                                   f"score {phrase[1]:.2f}")
+                tuning = True
+                if phrase[0] not in evidence:
+                    evidence.append(phrase[0])
+                break
+    if said is not None:        # one WARNING, stating what is written (cr-gp8 n4)
+        log.warning("[text] tuning text found ('%s', %s); %s", *said,
+                    f"written as a {shift:+d} semitone shift" if shift else "standard tuning written")
     capo, tempo = _agree("capo", capos, where), _agree("tempo", tempos, where)
-    log.info("Meta text: capo %s, tempo %s, tuning text %s; lines %s", capo, tempo, tuning, evidence)
-    return MetaText(capo, None if tempo is None else float(tempo), tuning, evidence)
+    log.info("Meta text: capo %s, tempo %s, tuning text %s (shift %d); lines %s", capo, tempo, tuning, shift,
+             evidence)
+    return MetaText(capo, None if tempo is None else float(tempo), tuning, evidence, shift,
+                    None if said is None else said[0])
 
 
 @dataclass

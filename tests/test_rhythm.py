@@ -716,3 +716,72 @@ def test_a_staff_bar_with_a_tab_rest_is_only_staff_or_spacing(values, caplog) ->
 def test_a_bar_of_tab_rests_only_is_not_a_staff_bar() -> None:
     events = [_ev(100, 1, kind="rest")]
     assert rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)[0].source == "marks"
+
+
+def test_strum_slash_beats_are_marked_slashed_including_a_tied_continuation() -> None:
+    """spitz (analysis/compare_spitz defect 2): a strum slash keeps its chord's frets and is marked slashed, also on
+    the tied continuation of an unrepresentable length; fret columns are not."""
+    events = [_ev(0, None, fret=9), _ev(100, None, kind="slash"), _ev(600, None, fret=5)]
+    bar = _bar(events)
+    rhythm.fill_slashes([bar], lambda raw, x: f"{AT}, x={x:.0f}")
+    bars = rhythm.to_bars(bar, (4, 4), None, 7, AT, grid=100.0)
+    rows = [(b.slashed, [n.fret for n in b.notes], bool(b.notes) and b.notes[0].tie_dest) for b in bars[0].beats]
+    slashed = [r for r in rows if r[0]]
+    assert len(slashed) == 2 and all(r[1] == [9] for r in slashed) and [r[2] for r in slashed] == [False, True]
+    assert all(not r[0] for r in rows if r not in slashed)
+
+
+def test_a_strum_arrow_goes_to_the_first_beat_of_its_chord_only() -> None:
+    """WP7: RawEvent.brush is written on the chord's first beat (like its pick stroke), not on a tied continuation."""
+    events = [_ev(0, 3), _ev(300, None, fret=5)]
+    events[1].brush = "down"
+    bars = rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)
+    rows = [(b.brush, [n.fret for n in b.notes], bool(b.notes) and b.notes[0].tie_dest) for b in bars[0].beats]
+    assert [r for r in rows if r[0]] == [("down", [5], False)] and len(rows) >= 3, rows
+
+
+def test_a_fermata_goes_to_the_first_beat_of_its_event_only() -> None:
+    """WP8: RawEvent.fermata is written on the event's first beat, not on a tied continuation."""
+    events = [_ev(0, 3), _ev(300, None, fret=5)]
+    events[1].fermata = True
+    bars = rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)
+    rows = [(b.fermata, [n.fret for n in b.notes], bool(b.notes) and b.notes[0].tie_dest) for b in bars[0].beats]
+    assert [r for r in rows if r[0]] == [(True, [5], False)] and len(rows) >= 3, rows
+
+
+def test_a_hairpin_goes_to_every_beat_of_its_event_tied_parts_too() -> None:
+    """WP8: GP8 marks every beat under a hairpin, so a tied continuation keeps it; other events do not get it."""
+    events = [_ev(0, 3), _ev(300, None, fret=5)]
+    events[1].hairpin = "Crescendo"
+    bars = rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)
+    rows = [(b.hairpin, [n.fret for n in b.notes]) for b in bars[0].beats]
+    assert [r[0] for r in rows] == [None] + ["Crescendo"] * (len(rows) - 1) and len(rows) >= 3, rows
+
+
+def test_hopo_marks_stay_on_the_struck_note_not_its_tied_continuation() -> None:
+    """WP8: HopoOrigin / HopoDestination belong to the struck note; a tied continuation (new Note) carries neither."""
+    events = [_ev(0, 3), _ev(300, None, fret=5)]
+    events[0].notes[0].hopo_origin = True
+    events[1].notes[0].hopo_dest = True
+    bars = rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)
+    rows = [(n.hopo_origin, n.hopo_dest, n.tie_dest) for b in bars[0].beats for n in b.notes]
+    assert rows[0] == (True, False, False) and rows[1] == (False, True, False)
+    assert all(r[:2] == (False, False) for r in rows[2:]) and len(rows) >= 3, rows
+
+
+def test_a_slide_stays_on_the_struck_note_not_its_tied_continuation() -> None:
+    """WP8: the Slide flags belong to the struck note; the tied continuation carries none."""
+    events = [_ev(0, 3), _ev(300, None, fret=5)]
+    events[1].notes[0].slide = 16
+    bars = rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)
+    rows = [(n.slide, n.tie_dest) for b in bars[0].beats for n in b.notes]
+    assert rows[1] == (16, False) and all(r[0] == 0 for r in rows[2:]) and len(rows) >= 3, rows
+
+
+def test_a_ghost_note_stays_a_ghost_note_in_the_bar() -> None:
+    """interstellar WP4: a parenthesised fret check_ties did not take as a tie (RawNote.ghost) is written as a ghost
+    note; the other notes are not."""
+    events = [_ev(0, 2), _ev(800, 2, fret=5)]
+    events[1].notes[0].ghost = True
+    bars = rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)
+    assert [(n.fret, n.ghost) for b in bars[0].beats for n in b.notes] == [(3, False), (5, True)]

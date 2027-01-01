@@ -15,8 +15,8 @@ def _score() -> Score:
     fsm7 = [Note(1, 2), Note(2, 2), Note(3, 2), Note(5, 2)]
     bar1 = Bar([
         Beat([Note(0, 0), Note(4, 0)], 8, stroke="down"),
-        Beat([Note(3, 2)], 16, stroke="up"),
-        Beat([Note(2, 2)], 8, dots=1),
+        Beat([Note(3, 2)], 16, stroke="up", slashed=True),
+        Beat([Note(2, 2, ghost=True)], 8, dots=1),
         Beat([], 4),
         Beat([Note(s, 0, dead=True) for s in range(6)], 4, stroke="down"),
         Beat([Note(1, 2, tie_origin=True)], 8, chord="A"),
@@ -109,10 +109,18 @@ def test_gp8_forms_match_reference(tmp_path: Path) -> None:
     with zipfile.ZipFile(out) as z:
         root = ET.fromstring(z.read(gpwriter.GPIF_NAME))
     beats = list(root.find("Beats"))
-    # stroke is a Brush property, written before the pickup properties
+    # stroke is a PickStroke property (as in the user's GP8-corrected files), written before the pickup properties
     props = [p.get("name") for p in beats[0].find("Properties")]
-    assert props == ["Brush", "PrimaryPickupVolume", "PrimaryPickupTone"]
-    assert not root.findall(".//Property[@name='PickStroke']")
+    assert props == ["PickStroke", "PrimaryPickupVolume", "PrimaryPickupTone"]
+    assert not root.findall(".//Property[@name='Brush']")
+    # strum slash: an empty <Slashed /> right before Notes (user's GP8-corrected file); other beats have none
+    assert [i for i, b in enumerate(beats) if b.find("Slashed") is not None] == [1]
+    tags = [e.tag for e in beats[1]]
+    assert tags.index("Slashed") + 1 == tags.index("Notes") and len(beats[1].find("Slashed")) == 0
+    # ghost note: <AntiAccent>Normal</AntiAccent> as the note's first child (interstellar corrected file); one only
+    ghosts = [n for n in root.find("Notes") if n.find("AntiAccent") is not None]
+    assert len(ghosts) == 1 and ghosts[0][0].tag == "AntiAccent" and ghosts[0][0].text == "Normal"
+    assert ghosts[0].findtext(".//Property[@name='String']/String") == "2"
     # chord ref: after the stem orientations, before Notes
     chord_beat = next(b for b in beats if b.find("Chord") is not None)
     tags = [e.tag for e in chord_beat]
@@ -171,6 +179,118 @@ def test_capo_zero_output_is_unchanged(tmp_path: Path) -> None:
     zero.capo = 0
     assert _gpif(zero, tmp_path) == plain
     assert '<Property name="CapoFret">\n<Fret>0</Fret>' in plain
+
+
+def test_a_half_step_down_tuning_shifts_the_staff_and_every_note(tmp_path: Path) -> None:
+    """WP6: as in the user's GP8-corrected chauchau file - staff Tuning pitches one semitone down, the tuning name,
+    and each note's Midi / concert / transposed pitch one semitone down (sharp spelling)."""
+    score = _score()
+    score.tuning = -1
+    text = _gpif(score, tmp_path)
+    root = ET.fromstring(text)
+    props = {p.get("name"): p for p in root.find("Tracks/Track/Staves/Staff/Properties")}
+    assert props["Tuning"].findtext("Pitches") == "39 44 49 54 58 63"
+    assert root.findtext("Tracks/Track/Staves/Staff/Properties/Name") == "Tune down 1/2 step"
+    assert "<Property name=\"TuningFlat\">\n<Enable />\n</Property>" in text       # template flag kept
+    low_e = root.find("Notes/Note")                                                  # bar 1 beat 1: string 0, fret 0
+    assert low_e.findtext(".//Property[@name='Midi']/Number") == "39"
+    assert [low_e.findtext(f".//Property[@name='{p}']/Pitch/{e}") for p in ("ConcertPitch", "TransposedPitch")
+            for e in ("Step", "Accidental", "Octave")] == ["D", "#", "3", "D", "#", "4"]
+    standard = _score()
+    plain = ET.fromstring(_gpif(standard, tmp_path))
+    assert ([n.findtext(".//Property[@name='Midi']/Number") for n in plain.find("Notes")] ==
+            [str(int(n.findtext(".//Property[@name='Midi']/Number")) + 1) for n in root.find("Notes")])
+
+
+def test_standard_tuning_output_is_unchanged_and_unknown_shifts_are_rejected(tmp_path: Path) -> None:
+    plain = _gpif(_score(), tmp_path)
+    zero = _score()
+    zero.tuning = 0
+    assert _gpif(zero, tmp_path) == plain
+    assert "<Pitches>40 45 50 55 59 64</Pitches>" in plain and "<Name><![CDATA[Standard]]></Name>" in plain
+    zero.tuning = -2                    # no GP8 encoding taken from a real file yet
+    with pytest.raises(ValueError):
+        _gpif(zero, tmp_path)
+
+
+def test_a_strum_arrow_is_a_brush_with_the_xproperties_gp8_wrote(tmp_path: Path) -> None:
+    """WP7: as in the user's GP8-corrected chauchau bar 120 - Brush Down in Properties before the pickup properties,
+    the two XProperties after them; a pick stroke on the same beat stays a PickStroke; other beats have neither."""
+    score = _score()
+    score.bars[1].beats[0].brush = "down"
+    score.bars[0].beats[1].brush = "up"
+    root = ET.fromstring(_gpif(score, tmp_path))
+    beats = list(root.find("Beats"))
+    brushed = [b for b in beats if b.find("Properties/Property[@name='Brush']") is not None]
+    assert len(brushed) == 2
+    chord, slash = brushed[1], brushed[0]
+    assert [p.get("name") for p in chord.find("Properties")] == ["Brush", "PickStroke", "PrimaryPickupVolume",
+                                                                  "PrimaryPickupTone"]
+    assert chord.findtext("Properties/Property[@name='Brush']/Direction") == "Down"
+    assert slash.findtext("Properties/Property[@name='Brush']/Direction") == "Up"
+    assert [e.tag for e in chord][-2:] == ["Properties", "XProperties"]
+    assert [(x.get("id"), x[0].tag, x[0].text) for x in chord.find("XProperties")] == [
+        ("687935489", "Int", "119"), ("687935490", "Float", "1")]
+    assert sum(b.find("XProperties") is not None for b in beats) == 2
+
+
+def test_a_fermata_is_written_on_its_masterbar_at_the_beats_offset(tmp_path: Path) -> None:
+    """WP8: as in the user's GP8-corrected chauchau bar 120 (Fermatas between Time and Bars, Type Medium, Length
+    0.5, Offset 0/1 on the first beat); a later beat's offset is its start in quarter notes (cr-final M1: the
+    user's "I see the light" bar 36 has 1/1 3/2 2/1 3/1 on its beats 3-6)."""
+    score = _score()
+    score.bars[1].beats[0].fermata = True
+    score.bars[0].beats[2].fermata = True        # after an eighth and a 16th: 3/4 of a quarter
+    root = ET.fromstring(_gpif(score, tmp_path))
+    first, second = list(root.find("MasterBars"))
+    assert [e.tag for e in second] == ["Key", "Time", "Fermatas", "Bars"]
+    assert [(f.findtext("Type"), f.findtext("Offset"), f.findtext("Length")) for f in second.find("Fermatas")] == [
+        ("Medium", "0/1", "0.5")]
+    assert [f.findtext("Offset") for f in first.find("Fermatas")] == ["3/4"]
+    assert root.find("MasterBars/MasterBar/Fermatas") is not None
+    plain = ET.fromstring(_gpif(_score(), tmp_path))
+    assert plain.find(".//Fermatas") is None
+
+
+def test_a_hairpin_is_written_on_each_beat_before_its_notes(tmp_path: Path) -> None:
+    """WP8: as in the user's GP8-corrected chauchau bar 16 - <Hairpin>Crescendo</Hairpin> right after the stem
+    orientations (before Chord and Notes; the order next to Chord is not confirmed by any sample), on a rest too."""
+    score = _score()
+    for beat in score.bars[0].beats:
+        beat.hairpin = "Crescendo"
+    root = ET.fromstring(_gpif(score, tmp_path))
+    beats = list(root.find("Beats"))
+    assert [b.findtext("Hairpin") for b in beats] == ["Crescendo"] * 6 + [None]
+    for b in beats[:6]:
+        tags = [e.tag for e in b]
+        assert tags.index("Hairpin") == tags.index("ConcertPitchStemOrientation") + 1
+
+
+def test_a_pull_off_is_written_as_hopo_properties_between_fret_and_midi(tmp_path: Path) -> None:
+    """WP8: as in the user's GP8-corrected chauchau bars 80/84 - HopoOrigin / HopoDestination (<Enable />) between
+    the Fret and Midi properties."""
+    score = _score()
+    score.bars[0].beats[1].notes[0].hopo_origin = True
+    score.bars[0].beats[2].notes[0].hopo_dest = True
+    root = ET.fromstring(_gpif(score, tmp_path))
+    flagged = [[p.get("name") for p in n.find("Properties")] for n in root.find("Notes")
+               if n.find(".//Property[@name='HopoOrigin']") is not None
+               or n.find(".//Property[@name='HopoDestination']") is not None]
+    assert flagged == [["ConcertPitch", "Fret", "HopoOrigin", "Midi", "String", "TransposedPitch"],
+                       ["ConcertPitch", "Fret", "HopoDestination", "Midi", "String", "TransposedPitch"]]
+    assert len(root.find(".//Property[@name='HopoOrigin']/Enable")) == 0
+
+
+def test_a_slide_is_written_as_slide_flags_before_string(tmp_path: Path) -> None:
+    """WP8: as in the user's GP8-corrected chauchau file - <Property name="Slide"><Flags>16</Flags></Property>
+    between Midi (Muted) and String."""
+    score = _score()
+    score.bars[0].beats[1].notes[0].slide = 16
+    root = ET.fromstring(_gpif(score, tmp_path))
+    slid = [n for n in root.find("Notes") if n.find(".//Property[@name='Slide']") is not None]
+    assert len(slid) == 1 and slid[0].findtext(".//Property[@name='Slide']/Flags") == "16"
+    assert [p.get("name") for p in slid[0].find("Properties")] == ["ConcertPitch", "Fret", "Midi", "Slide", "String",
+                                                                  "TransposedPitch"]
 
 
 def test_capo_out_of_range_rejected(tmp_path: Path) -> None:

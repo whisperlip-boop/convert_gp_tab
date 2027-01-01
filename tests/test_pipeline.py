@@ -144,9 +144,9 @@ def test_every_conversion_warning_has_exactly_one_category_tag() -> None:
 # --- 7.3: settings, result counters, notices -------------------------------------------------------------------
 
 
-def _meta(capo=None, tempo=None, tuning=False, evidence=()):
+def _meta(capo=None, tempo=None, tuning=False, evidence=(), tuning_line=None):
     from gp8tab import annotations
-    return annotations.MetaText(capo, tempo, tuning, list(evidence))
+    return annotations.MetaText(capo, tempo, tuning, list(evidence), tuning_line=tuning_line)
 
 
 def test_precedence_user_over_video_text_over_estimate() -> None:
@@ -186,12 +186,21 @@ def test_notices_for_decode_stop_tuning_small_notation_and_clipped_chords(caplog
     text = pipeline._Text()
     text.cut = [(0, 1463.0, 1), (2, 297.0, 7), (2, 300.0, 7), (8, 1096.0, 1)]
     text.clipped_uncertain = 41
-    meta = _meta(tuning=True, evidence=["Capo 2", "Tune down 1/2 step"])
+    meta = _meta(tuning=True, evidence=["Capo 2", "Tune down 1/2 step"], tuning_line="Tune down 1/2 step")
     with caplog.at_level(logging.WARNING, logger="gp8tab"):
         notices = pipeline._notices(scan, meta, text)
     assert notices[0] == "Notation is small (...)."
     assert notices[1].startswith("The video could be read only up to 00:20.0 (500 of 1000 frames)")
     assert "Tune down 1/2 step" in notices[2] and "standard tuning" in notices[2]
+    shifted = _meta(tuning=True, evidence=["Tune down 1/2 step"], tuning_line="Tune down 1/2 step")
+    shifted.tuning = -1
+    assert pipeline._notices(SimpleNamespace(profile=None, notices=[]), shifted, pipeline._Text()) == [
+        "Tuning text found in the video (Tune down 1/2 step); the file is written in Tune down 1/2 step."]
+    # cr-final m6: the line that gave the shift is quoted, not the first line with a tuning word
+    other = _meta(tuning=True, evidence=["Tuning: see below", "Half step down"], tuning_line="Half step down")
+    other.tuning = -1
+    assert pipeline._notices(SimpleNamespace(profile=None, notices=[]), other, pipeline._Text()) == [
+        "Tuning text found in the video (Half step down); the file is written in Tune down 1/2 step."]
     assert "41 chord names" in notices[3] and "pages 1, 3, 9" in notices[3]
     clipped = [r.getMessage() for r in caplog.records if "top edge" in r.getMessage()]
     assert len(clipped) == 1 and clipped[0].startswith("[text] ")
@@ -705,3 +714,79 @@ def test_short_marked_bar_keeps_the_read_meter_with_a_rest(caplog) -> None:
     assert [b.time_sig for b in bars] == [(4, 4), (4, 4), (4, 4)]
     assert len(bars[1].beats) == 4 and not bars[1].beats[2].notes                 # the rest in the gap at 250
     assert any("Bar 2 " in r.getMessage() and "rest inserted" in r.getMessage() for r in caplog.records)
+
+
+def test_a_tie_reaches_back_at_most_one_barline(caplog) -> None:
+    """interstellar bars 60-67 (analysis/compare_interstellar A1/A4): a parenthesised fret whose same-fret origin lies
+    two or more bars back is not a tie - written as a ghost note and listed under 'Notes to check' by bar; an origin in
+    the same or the directly preceding bar is kept."""
+    from gp8tab.model import Bar, Beat, Note
+    bars = [Bar([Beat([Note(3, 2)], 1)]), Bar([Beat([Note(3, 2, tie_dest=True)], 1)]),
+            Bar([Beat([Note(3, 2, tie_dest=True)], 2), Beat([Note(3, 2, tie_dest=True)], 2)]),
+            Bar([Beat([], 1)]), Bar([Beat([Note(3, 2, tie_dest=True)], 1)])]
+    with caplog.at_level(logging.WARNING, logger="gp8tab.pipeline"):
+        pipeline.resolve_ties(bars)
+    flags = [[(n.tie_origin, n.tie_dest) for beat in bar.beats for n in beat.notes] for bar in bars]
+    assert flags == [[(True, False)], [(True, True)], [(True, True), (False, True)], [], [(False, False)]]
+    assert [n.ghost for bar in bars for beat in bar.beats for n in beat.notes] == [False] * 4 + [True]
+    said = [r.getMessage() for r in caplog.records]
+    assert len(said) == 1 and said[0].startswith("[note] Bar 5: ") and "bar 3" in said[0]
+    assert said[0].endswith("written as a ghost note")
+    assert pipeline._notes_to_check(said, [], pipeline._Text())[0].startswith("Bar 5: ")
+
+
+def test_a_hammer_on_or_pull_off_is_written_only_as_an_intact_pair(caplog) -> None:
+    """cr-final m4: HopoOrigin needs HopoDestination on the next note on its string, struck (not a tied part), and the
+    other way round. An intact pair (also across a barline, and a chain origin -> dest+origin -> dest) is kept; an
+    origin split into tied parts by the rhythm, or whose destination was merged away, is written as neither, with one
+    [note] WARNING per pair listed under 'Notes to check'."""
+    from gp8tab.model import Bar, Beat, Note
+
+    def hopo(fret, origin=False, dest=False, tie=False):
+        return Note(0, fret, tie_dest=tie, hopo_origin=origin, hopo_dest=dest)
+
+    bars = [Bar([Beat([hopo(7, origin=True)], 4), Beat([hopo(5, dest=True)], 4)]),              # kept
+            Bar([Beat([hopo(7, origin=True)], 4)]), Bar([Beat([hopo(5, dest=True, origin=True)], 4),
+                                                         Beat([hopo(7, dest=True)], 4)]),         # kept: barline, chain
+            Bar([Beat([hopo(9, origin=True)], 4), Beat([hopo(9, tie=True)], 4),
+                 Beat([hopo(7, dest=True)], 4)]),                                                 # split origin
+            Bar([Beat([hopo(9, origin=True)], 4), Beat([hopo(3)], 4)]),                           # dest merged away
+            Bar([Beat([hopo(3)], 4), Beat([hopo(5, dest=True)], 4)]),                             # origin merged away
+            Bar([Beat([hopo(9, origin=True)], 4)])]                                               # nothing after it
+    with caplog.at_level(logging.WARNING, logger="gp8tab.pipeline"):
+        pipeline.resolve_hopos(bars)
+    flags = [[(n.hopo_origin, n.hopo_dest) for beat in bar.beats for n in beat.notes] for bar in bars]
+    assert flags == [[(True, False), (False, True)], [(True, False)], [(True, True), (False, True)],
+                     [(False, False)] * 3, [(False, False)] * 2, [(False, False)] * 2, [(False, False)]]
+    said = [r.getMessage() for r in caplog.records]
+    assert [m[:12] for m in said] == ["[note] Bar 4", "[note] Bar 5", "[note] Bar 6", "[note] Bar 7"], said
+    assert all(m.endswith("not converted") for m in said)
+    assert [t[:6] for t in pipeline._notes_to_check(said, [], pipeline._Text())] == ["Bar 4:", "Bar 5:", "Bar 6:",
+                                                                                     "Bar 7:"]
+
+
+def test_a_parenthesised_fret_under_a_diamond_is_a_ghost_note_even_after_the_same_fret(caplog) -> None:
+    """WP5 (interstellar bars 60-67, the 12 notes A1 kept): "(n)" with the same fret in the previous bar is a tie - unless
+    its staff head is a diamond (a harmonic): then a ghost note, an INFO line and one notice with its bar, no WARNING;
+    an unsure head is warned once (a repeated page replays it) and the tie rule decides."""
+    from gp8tab.model import Note
+
+    def page(index: int, heads: list[str], repeat: int = 1) -> tuple:
+        bars = [RawBar(index, 0, 0, 0, 800, [RawEvent(100, "notes", [RawNote(3, 2, False, False, SURE)])], [], []),
+                RawBar(index, 0, 1, 800, 1600, [RawEvent(900 + 100 * k, "notes", [RawNote(3, 2, False, True, SURE,
+                                                                                          head=h)])
+                                                for k, h in enumerate(heads)], [], [])]
+        return SimpleNamespace(index=index, t0=10.0 * index, repeat=repeat), bars
+    pages = [page(0, ["diamond", "", "unsure"], repeat=2)]
+    with caplog.at_level(logging.INFO, logger="gp8tab.pipeline"):
+        pipeline.check_ties(pages, 1.0)
+    notes = [e.notes[0] for e in pages[0][1][1].events]
+    assert [(n.tie_dest, n.ghost) for n in notes] == [(False, True), (True, False), (True, False)]
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warned) == 1 and "neither clearly a diamond" in warned[0] and "x=1100" in warned[0]
+    assert any("under a diamond notehead" in r.getMessage() and r.levelno == logging.INFO for r in caplog.records)
+    pages[0][1][0].events.append(RawEvent(500, "slash", [Note(3, 2)]))    # a filled strum slash: model Notes
+    text = pipeline._Text()
+    text.bar_of = {id(pages[0][1][0]): 60, id(pages[0][1][1]): 61}
+    assert pipeline._harmonic_notices(pages, text) == [
+        "Parenthesised frets under diamond noteheads (harmonics) are written as ghost notes, not ties: bar 61."]

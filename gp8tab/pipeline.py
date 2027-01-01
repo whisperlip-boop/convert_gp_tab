@@ -266,6 +266,7 @@ def _assemble_in(title: str, scan: video.VideoScan, progress: Progress, options:
     text.clipped_uncertain = _clipped_uncertain(raw_pages, text)
     bars = _resolve_rhythm(raw_pages, scale, text)
     text.notices += _held_voice_notices(raw_pages, text)
+    text.notices += _harmonic_notices(raw_pages, text)
     if not scan.tape:
         bpm = page_bpm or layout.DEFAULT_BPM
         _check_wide_bars([page for page, _ in raw_pages], text.page_beats, bpm, text.wide, scale)
@@ -273,6 +274,7 @@ def _assemble_in(title: str, scan: video.VideoScan, progress: Progress, options:
         if text.bar_numbers:
             _check_bar_numbers(raw_pages, text.bar_numbers, scale)
     resolve_ties(bars)
+    resolve_hopos(bars)
     meter = Setting(bars[0].time_sig if bars else (4, 4), text.meter_source)
     meta = _read_meta(scan)
     if not keep_pages:
@@ -291,7 +293,7 @@ def _assemble_in(title: str, scan: video.VideoScan, progress: Progress, options:
         chords = [b.chord for b in bar.beats if b.chord]
         if chords:
             log.info("Bar %d chords: %s", i, " ".join(chords))
-    score = Score(title, tempo.value, meter.value, bars, capo=capo.value)
+    score = Score(title, tempo.value, meter.value, bars, capo=capo.value, tuning=meta.tuning)
     return score, _Run(scan, raw_pages, text, tempo, capo, meter, _notices(scan, meta, text))
 
 
@@ -329,9 +331,9 @@ def _notices(scan: video.VideoScan, meta: annotations.MetaText, text: "_Text") -
         out.append(f"The video could be read only up to {_clock(scan.frames_decoded / profile.fps)} "
                    f"({scan.frames_decoded} of {profile.frames} frames); notation after that point is missing.")
     if meta.tuning_text:
-        line = next((e for e in meta.evidence if any(w in e.lower() for w in annotations.TUNING_WORDS)), None)
-        out.append(f"Tuning text found in the video{f' ({line})' if line else ''}; the file is written in standard "
-                   f"tuning.")
+        line = meta.tuning_line         # the line that gave the shift, never another one (cr-final m6)
+        written = gpwriter.TUNING_NAMES[meta.tuning] if meta.tuning else "standard tuning"
+        out.append(f"Tuning text found in the video{f' ({line})' if line else ''}; the file is written in {written}.")
     if text.cut or text.clipped_uncertain:
         pages = sorted({page + 1 for page, _, _ in text.cut})
         lost = sum(n for _, _, n in text.cut)
@@ -651,6 +653,15 @@ def _held_voice_notices(raw_pages: list[tuple[video.Page, list[recognize.RawBar]
     # a lower bound: a held note that starts between onsets or continues a tie is not seen (qa-glyph: bars 25, 61, 118)
     return [f"At least {n} bars have a held lower voice (e.g. a bass dotted half); its notes are written up to "
             f"the next onset."] if n else []
+
+
+def _harmonic_notices(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], text: "_Text") -> list[str]:
+    """One notice for the parenthesised frets under diamond staff noteheads (WP5): harmonics written as ghost notes,
+    with their bars (the held-voice pattern: a video's norm, not a [note] WARNING each; every one has an INFO line)."""
+    bars = sorted({text.bar_of[id(raw)] for _, raws in raw_pages for raw in raws if id(raw) in text.bar_of
+                   for e in raw.events if e.kind == "notes" for n in e.notes if n.head == "diamond" and n.ghost})
+    return [f"Parenthesised frets under diamond noteheads (harmonics) are written as ghost notes, not ties: bar"
+            f"{'s' if len(bars) > 1 else ''} {', '.join(map(str, bars))}."] if bars else []
 
 
 def _clipped_uncertain(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], text: "_Text") -> int:
@@ -1072,7 +1083,7 @@ def _annotate_pages(scan: video.VideoScan, finals: list, scale: float, text: _Te
     numbers: list[dict] = []
     for page, _, per in finals:
         got = annotations.annotate_page(page, [[e for b in system_bars for e in b.events] for system_bars in per],
-                                        polarity, scan.fps, scale, style)
+                                        polarity, scan.fps, scale, style, hopos=not scan.tape)
         _attach_chords(page, per, got.chords, scale)
         chords += [c for system_chords in got.chords for c in system_chords]
         text.cut += [(page.index, x, n) for x, n in got.cut]
@@ -1273,8 +1284,17 @@ def _rhythm_marks(finals: list[tuple[video.Page, list[recognize.SystemRead], lis
             if style is not None:
                 marks = stems.read_marks(page.ink, read.system, style)
             stems.mark_bars(read, bars, marks, bar_lens, rings)
+            heads = None
             if style is None and read.system.notation is not None:      # WP5c: durations from the standard staff
-                stems.mark_from_notation(bars, stems.read_notation(page.ink, read.system), read.system.notation[2])
+                heads = stems.read_notation(page.ink, read.system)
+                stems.mark_from_notation(bars, heads, read.system.notation[2])
+            if read.system.notation is not None and any(n.tie_dest for bar in bars for e in bar.events
+                                                        for n in e.notes):   # WP5: diamond heads over "(n)"
+                heads = heads if heads is not None else stems.read_notation(page.ink, read.system)
+                stems.mark_heads(bars, heads, read.system.notation[2], page.ink)
+            stems.strum_arrows(read, bars, page.ink)
+            stems.read_hairpins(read, bars, page.ink)
+            stems.read_slides(read, bars, page.ink)
             recognize.warn_marks(read, bars)
     events = [e for _, _, per in finals for bars in per for bar in bars for e in bar.events]
     kinds = Counter(e.kind for e in events)
@@ -1325,8 +1345,10 @@ def set_spans(items: list[tuple[staff.System, list[recognize.RawBar], recognize.
 def check_ties(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], scale: float, tape: bool = False) -> None:
     """Architecture §4.6 on the recognised notes, in play order (repeats included): a parenthesised note is a tie
     destination only if the latest earlier note on its string, on this or the directly preceding page, has the same
-    fret; otherwise it becomes a plain note with a located WARNING (a tie never links across a skipped page). `tape`:
-    the bars are tape.merge's, contiguous on the tape whatever view they were read in (a gap there is warned)."""
+    fret; otherwise it becomes a ghost note (GP8 prints it "(n)") with a located WARNING (a tie never links across a
+    skipped page). One under a diamond staff notehead (RawNote.head, stems.mark_heads) is a harmonic and always a
+    ghost note (INFO + one notice); an unsure head is warned and the rule above decides. `tape`: the bars are
+    tape.merge's, contiguous on the tape whatever view they were read in (a gap there is warned)."""
     last: dict[int, recognize.RawNote] = {}
     previous = None
     for page, bars in raw_pages:
@@ -1334,47 +1356,95 @@ def check_ties(raw_pages: list[tuple[video.Page, list[recognize.RawBar]]], scale
             last.clear()                    # a page without a staff lies between: nothing to tie to
         previous = page.index
         # TODO(WP7): a repeated page re-runs the check, so its first notes may tie to the previous repetition
-        for _ in range(page.repeat):
+        for play in range(page.repeat):
             for bar in bars:
                 for e in bar.events:
                     for n in e.notes:
                         if n.tie_dest:
                             origin = last.get(n.string)
                             where = recognize.where(page.index, page.t0, e.x, 5 - n.string, scale, bar.system)
-                            if origin is None:
-                                log.warning("%s: [note] parenthesised fret %s has no earlier note on its string "
-                                            "(or a page between was skipped); written as a plain note", where,
+                            if n.head == "unsure" and play == 0:     # a kept tie is checked again on a repeat
+                                log.warning("%s: [note] staff notehead over parenthesised fret %s is neither clearly "
+                                            "a diamond (harmonic) nor an oval; the tie rule decides", where,
                                             "X" if n.dead else n.fret)
-                                n.tie_dest = False
+                            if n.head == "diamond":     # a harmonic: listed in one notice (_harmonic_notices)
+                                log.info("%s: parenthesised fret %s under a diamond notehead (harmonic); written as "
+                                         "a ghost note", where, "X" if n.dead else n.fret)
+                                n.tie_dest, n.ghost = False, True
+                            elif origin is None:
+                                log.warning("%s: [note] parenthesised fret %s has no earlier note on its string "
+                                            "(or a page between was skipped); written as a ghost note", where,
+                                            "X" if n.dead else n.fret)
+                                n.tie_dest, n.ghost = False, True
                             elif (origin.fret, origin.dead) != (n.fret, n.dead):
                                 log.warning("%s: [note] parenthesised fret %s is not a tie (earlier note %s; "
                                             "harmonic/ghost "
-                                            "note?); written as a plain note", where, "X" if n.dead else n.fret,
+                                            "note?); written as a ghost note", where, "X" if n.dead else n.fret,
                                             "X" if origin.dead else origin.fret)
-                                n.tie_dest = False
+                                n.tie_dest, n.ghost = False, True
                         last[n.string] = n
+
+
+def resolve_hopos(bars: list[Bar]) -> None:
+    """cr-final m4: a hammer-on / pull-off is written only as an intact pair - HopoOrigin on a note and
+    HopoDestination on the next note on its string, struck (not a tied part). When the rhythm merged one of the two
+    into another onset (one note per string) or split the origin into tied parts, neither flag is written, with one
+    [note] WARNING for the pair."""
+    last: dict[int, tuple[Note, int]] = {}
+    broken: set[int] = set()        # strings whose origin was just dropped: its destination needs no second WARNING
+    for bar_no, bar in enumerate(bars, 1):
+        for beat in bar.beats:
+            for note in beat.notes:
+                origin, origin_bar = last.get(note.string, (None, 0))
+                paired = origin is not None and origin.hopo_origin and note.hopo_dest and not note.tie_dest
+                if origin is not None and origin.hopo_origin and not paired:
+                    log.warning("[note] Bar %d: hammer-on / pull-off from fret %s on string %d has no struck next "
+                                "note (merged or tied over by the rhythm); not converted", origin_bar, origin.fret,
+                                6 - note.string)
+                    origin.hopo_origin = False
+                    broken.add(note.string)
+                if note.hopo_dest and not paired:
+                    if note.string not in broken:
+                        log.warning("[note] Bar %d: hammer-on / pull-off to fret %s on string %d has no note it "
+                                    "starts from (merged by the rhythm); not converted", bar_no, note.fret,
+                                    6 - note.string)
+                    note.hopo_dest = False
+                if not note.tie_dest:
+                    broken.discard(note.string)
+                last[note.string] = note, bar_no
+    for string, (origin, origin_bar) in last.items():
+        if origin.hopo_origin:
+            log.warning("[note] Bar %d: hammer-on / pull-off from fret %s on string %d has no struck next note "
+                        "(merged or tied over by the rhythm); not converted", origin_bar, origin.fret, 6 - string)
+            origin.hopo_origin = False
 
 
 def resolve_ties(bars: list[Bar]) -> None:
     """Mark the origin of every tie: the most recent earlier note on the same string. Recognised ties were checked by
     `check_ties`; a tie destination still without a same-fret origin here (an origin note dropped by rhythm) is
-    cleared with a WARNING."""
-    last: dict[int, Note] = {}
+    written as a ghost note with a WARNING, and so is one whose origin is two or more bars back (a tie crosses at most
+    one barline; interstellar's harmonics "(n)" matched a fret 6 bars earlier)."""
+    last: dict[int, tuple[Note, int]] = {}
     for bar_no, bar in enumerate(bars, 1):
         for beat in bar.beats:
             for note in beat.notes:
                 if note.tie_dest:
-                    origin = last.get(note.string)
+                    origin, origin_bar = last.get(note.string, (None, 0))
                     if origin is None:
-                        log.warning("[note] Bar %d: tied note on string %d has no earlier note; tie removed",
-                                    bar_no, 6 - note.string)
-                        note.tie_dest = False
+                        log.warning("[note] Bar %d: tied note on string %d has no earlier note; tie removed, written "
+                                    "as a ghost note", bar_no, 6 - note.string)
+                        note.tie_dest, note.ghost = False, True
                     elif (origin.fret, origin.dead) != (note.fret, note.dead):
                         log.warning("[note] Bar %d: parenthesised fret %s on string %d is not a tie (earlier note %s; "
-                                    "harmonic/ghost note?); written as a plain note", bar_no,
+                                    "harmonic/ghost note?); written as a ghost note", bar_no,
                                     "X" if note.dead else note.fret, 6 - note.string,
                                     "X" if origin.dead else origin.fret)
-                        note.tie_dest = False
+                        note.tie_dest, note.ghost = False, True
+                    elif origin_bar < bar_no - 1:
+                        log.warning("[note] Bar %d: parenthesised fret %s on string %d is not a tie (same fret last "
+                                    "played in bar %d; harmonic/ghost note?); written as a ghost note", bar_no,
+                                    "X" if note.dead else note.fret, 6 - note.string, origin_bar)
+                        note.tie_dest, note.ghost = False, True
                     else:
                         origin.tie_origin = True
-                last[note.string] = note
+                last[note.string] = note, bar_no

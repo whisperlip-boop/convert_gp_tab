@@ -905,3 +905,202 @@ def test_dot_beside_a_stem_widened_by_its_beam() -> None:
     cv2.circle(mask.view(np.uint8), (816, 330), 5, 1, -1)      # an 11-px dot 14 px right of the stem centre
     got = {round(st.x): st.dots for st in stems.read_marks(mask, sy).stems}
     assert [d for x, d in got.items() if 798 <= x <= 808] == [1], got
+
+
+# --- WP7: strum / arpeggio arrow drawn inside the TAB staff (chauchau bar 120) ----------------------------------------
+
+
+def _arrow_staff(head: str | None, x: int = 300, out: int = 8, stem_below: bool = False) -> tuple[np.ndarray,
+                                                                                                    staff.System]:
+    """A 6-line TAB (s = 20) with a 4-px vertical line at x from `out` px above the top line to 12 px below the
+    bottom one, a triangle head (14 px wide, 15 px tall) at its top / bottom end or none, a barline at 200, and
+    optionally a stem hanging from the 3rd string far below the staff (as TAB stems do) at x + 60."""
+    s, ys = 20, [100 + 20 * k for k in range(6)]
+    mask = np.zeros((330, 700), np.uint8)
+    for y in ys:
+        mask[y:y + 2, 50:650] = 1
+    mask[ys[0]:ys[-1] + 2, 200:203] = 1                              # barline: exactly top to bottom
+    a, b = ys[0] - out, ys[-1] + 12
+    mask[a:b, x - 2:x + 2] = 1
+    if head is not None:
+        tip = a if head == "top" else b
+        step = 1 if head == "top" else -1
+        for r in range(15):
+            half = 1 + r * 6 // 14
+            mask[tip + step * r, x - half:x + half + 1] = 1
+    if stem_below:
+        mask[ys[2]:ys[-1] + 60, x + 60:x + 63] = 1
+    sy = staff.System([float(y) + 0.5 for y in ys], float(s), 50, 650, [(50, 200), (203, 650)], None,
+                      [(48, 50), (200, 203), (650, 652)], [1, 1])
+    return mask.astype(bool), sy
+
+
+def _arrow_events(xs: list[float], strings: int = 5) -> tuple[list, list]:
+    events = [recognize.RawEvent(x, "notes", [recognize.RawNote(k, 0, False, False, None) for k in range(strings)])
+              for x in xs]
+    return events, [SimpleNamespace(events=events)]
+
+
+def _arrow_read(sy: staff.System) -> SimpleNamespace:
+    return SimpleNamespace(system=sy, at=lambda x, line=None: f"x={x:.0f}")
+
+
+@pytest.mark.parametrize("head, brush", [("top", "down"), ("bottom", "up")])
+def test_a_strum_arrow_in_the_staff_sets_the_brush_of_the_chord_right_of_it(head: str, brush: str) -> None:
+    """WP7: head at the top (towards the high strings) = Brush Down, as GP8 stores chauchau bar 120; head at the bottom
+    = Up (convention; no real sample). Only the chord just right of the arrow gets it, not the barline or the stem."""
+    mask, sy = _arrow_staff(head, stem_below=True)
+    events, bars = _arrow_events([316.0, 360.0, 420.0])
+    stems.strum_arrows(_arrow_read(sy), bars, mask)
+    assert [e.brush for e in events] == [brush, None, None]
+
+
+def test_lines_that_are_no_arrow_are_not_converted_and_a_headless_one_is_warned(caplog) -> None:
+    """WP7 guards: a barline, a stem hanging far below the staff and a short stroke give nothing and no WARNING; a
+    line across the staff without a head is a [note] WARNING (not converted), as is an arrow with no chord of
+    >= 2 notes right of it."""
+    mask, sy = _arrow_staff(None, stem_below=True)
+    events, bars = _arrow_events([316.0])
+    with caplog.at_level(logging.WARNING, logger="gp8tab.stems"):
+        stems.strum_arrows(_arrow_read(sy), bars, mask)
+    warned = [r.getMessage() for r in caplog.records]
+    assert events[0].brush is None
+    assert len(warned) == 1 and warned[0].startswith("x=300: [note] vertical line across the staff"), warned
+    short = np.zeros_like(mask)
+    short[:, :] = mask[:, :]
+    short[:, 298:303] = False
+    short[125:160, 299:302] = True                                   # a '1'-high stroke between two strings
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="gp8tab.stems"):
+        stems.strum_arrows(_arrow_read(sy), bars, short)
+    assert events[0].brush is None and not caplog.records
+    mask, sy = _arrow_staff("top")
+    events, bars = _arrow_events([316.0], strings=1)                 # a single note is no strummed chord
+    with caplog.at_level(logging.WARNING, logger="gp8tab.stems"):
+        stems.strum_arrows(_arrow_read(sy), bars, mask)
+    assert events[0].brush is None
+    assert any("strum arrow ('down') with no chord right of it" in r.getMessage() for r in caplog.records)
+
+
+def test_a_line_starting_far_above_the_staff_is_no_arrow() -> None:
+    """WP7: a stem above the staff longer than ARROW_OUT_S (and cut by the band) is not read as an arrow."""
+    mask, sy = _arrow_staff("top", out=40)
+    events, bars = _arrow_events([316.0])
+    stems.strum_arrows(_arrow_read(sy), bars, mask)
+    assert events[0].brush is None
+
+
+# --- WP8: hairpins under the TAB (chauchau bars 16/40/56) ------------------------------------------------------------
+
+
+def _hairpin_staff(shape: str) -> tuple[np.ndarray, staff.System]:
+    """A 6-line TAB (s = 20, bottom line y = 200) with one mark 3 s under it between x 300 and 690: a crescendo
+    (lines meeting at the left, 30 px open at the right), a decrescendo, the continued part of a crescendo (14 px
+    open at the left, 30 at the right), a beam (a straight 6-px bar), a slur (a curved
+    arc) or an accent ('>' 20 px long)."""
+    s, ys = 20, [100 + 20 * k for k in range(6)]
+    mask = np.zeros((330, 800), np.uint8)
+    for y in ys:
+        mask[y:y + 2, 50:750] = 1
+    mid = 275
+    if shape in ("crescendo", "decrescendo"):
+        a, b = ((300, mid), (690, mid)) if shape == "crescendo" else ((690, mid), (300, mid))
+        far = b[0]
+        cv2.line(mask, a, (far, mid - 15), 1, 2)
+        cv2.line(mask, a, (far, mid + 15), 1, 2)
+    elif shape == "continued":
+        cv2.line(mask, (300, mid - 7), (690, mid - 15), 1, 2)
+        cv2.line(mask, (300, mid + 7), (690, mid + 15), 1, 2)
+    elif shape == "beam":
+        mask[mid - 3:mid + 3, 300:690] = 1
+    elif shape == "slur":
+        cv2.ellipse(mask, (495, mid + 12), (195, 24), 0, 180, 360, 1, 2)
+    elif shape == "accent":
+        cv2.line(mask, (480, mid - 8), (500, mid), 1, 2)
+        cv2.line(mask, (480, mid + 8), (500, mid), 1, 2)
+    sy = staff.System([float(y) + 0.5 for y in ys], float(s), 50, 750, [(50, 750)], None, [(48, 50), (750, 752)], [1])
+    return mask.astype(bool), sy
+
+
+@pytest.mark.parametrize("shape, kind", [("crescendo", "Crescendo"), ("decrescendo", "Decrescendo")])
+def test_a_hairpin_under_the_tab_marks_every_event_in_its_extent(shape: str, kind: str) -> None:
+    """WP8: every event within the hairpin's x extent (+- HAIRPIN_PAD_S) gets it, as GP8 marks every beat under it
+    (chauchau bar 16, its opening rest included); closed at the left = Crescendo, at the right = Decrescendo (no
+    real decrescendo sample)."""
+    mask, sy = _hairpin_staff(shape)
+    events, bars = _arrow_events([250.0, 295.0, 500.0, 698.0, 740.0])
+    stems.read_hairpins(_arrow_read(sy), bars, mask)
+    assert [e.hairpin for e in events] == [None, kind, kind, kind, None]
+
+
+@pytest.mark.parametrize("shape", ["beam", "slur", "accent"])
+def test_beams_slurs_and_accents_are_no_hairpins(shape: str, caplog) -> None:
+    """WP8 guards: a straight bar does not open, a slur curves, an accent is short - none is a hairpin, silently."""
+    mask, sy = _hairpin_staff(shape)
+    events, bars = _arrow_events([500.0])
+    with caplog.at_level(logging.WARNING, logger="gp8tab.stems"):
+        stems.read_hairpins(_arrow_read(sy), bars, mask)
+    assert events[0].hairpin is None and not caplog.records
+
+
+def test_a_hairpin_part_open_at_both_ends_is_warned_not_dropped_silently(caplog) -> None:
+    """cr-final m3: the half of a hairpin continued on the next system meets at neither end; it is not converted
+    (as before) but is a [note] WARNING, so 'Notes to check' lists it."""
+    mask, sy = _hairpin_staff("continued")
+    events, bars = _arrow_events([500.0])
+    with caplog.at_level(logging.WARNING, logger="gp8tab.stems"):
+        stems.read_hairpins(_arrow_read(sy), bars, mask)
+    assert events[0].hairpin is None
+    assert any("[note] hairpin part open at both ends" in r.getMessage() for r in caplog.records), caplog.text
+
+
+def test_a_hairpin_with_nothing_over_it_is_warned(caplog) -> None:
+    mask, sy = _hairpin_staff("crescendo")
+    events, bars = _arrow_events([100.0])
+    with caplog.at_level(logging.WARNING, logger="gp8tab.stems"):
+        stems.read_hairpins(_arrow_read(sy), bars, mask)
+    assert events[0].hairpin is None
+    assert any("[note] crescendo hairpin with no note or rest over it" in r.getMessage() for r in caplog.records)
+
+
+
+# --- WP8: slide into a note (chauchau: '/' before the fret) ----------------------------------------------------------
+
+
+def _slide_case(stroke: str, notes_x: list[float]) -> tuple[SimpleNamespace, SimpleNamespace, np.ndarray]:
+    """A 6-line TAB (s = 20, lines y 100-200) with a 17 x 17 px stroke centred at (320, 180) on the 5th line - rising
+    '/', falling '\\' or a curved arc piece - recorded as one unexplained mark, and notes on GP string 1 (that line)
+    at `notes_x`."""
+    s, ys = 20, [100 + 20 * k for k in range(6)]
+    mask = np.zeros((330, 700), np.uint8)
+    for y in ys:
+        mask[y:y + 2, 50:650] = 1
+    if stroke == "rising":
+        cv2.line(mask, (312, 188), (328, 172), 1, 3)
+    elif stroke == "falling":
+        cv2.line(mask, (312, 172), (328, 188), 1, 3)
+    else:
+        cv2.ellipse(mask, (320, 188), (9, 14), 0, 180, 360, 1, 3)
+    sy = staff.System([float(y) + 0.5 for y in ys], float(s), 50, 650, [(50, 650)], None, [(48, 50), (650, 652)], [1])
+    events = [recognize.RawEvent(x, "notes", [recognize.RawNote(1, 5, False, False, None)]) for x in notes_x]
+    bar = SimpleNamespace(events=events, unexplained=[320.0])
+    read = SimpleNamespace(system=sy, at=lambda x, line=None: f"x={x:.0f}", marks=[(320.0, 180.0, 17, 17)])
+    return read, bar, mask.astype(bool)
+
+
+@pytest.mark.parametrize("stroke, flags", [("rising", 16), ("falling", 32)])
+def test_a_slide_stroke_before_a_fret_slides_into_that_note(stroke: str, flags: int) -> None:
+    """WP8: '/' just left of a fret = slide in from below (GP8 Slide Flags 16, as chauchau's corrected file), '\\' =
+    from above (32; no real sample); the mark is then explained (no [technique] WARNING for it)."""
+    read, bar, mask = _slide_case(stroke, [345.0, 420.0])
+    stems.read_slides(read, [bar], mask)
+    assert [e.notes[0].slide for e in bar.events] == [flags, 0] and bar.unexplained == []
+
+
+@pytest.mark.parametrize("stroke, notes_x", [("arc", [345.0]), ("rising", [295.0, 345.0]), ("rising", [420.0])])
+def test_marks_that_are_no_slide_into_a_note_stay_unexplained(stroke: str, notes_x: list[float]) -> None:
+    """WP8 guards: a curved piece (a tie) is no slide; a stroke between two notes (a slide from one to the other) and
+    one with no note right of it are not written and keep their unexplained-mark WARNING."""
+    read, bar, mask = _slide_case(stroke, notes_x)
+    stems.read_slides(read, [bar], mask)
+    assert all(e.notes[0].slide == 0 for e in bar.events) and bar.unexplained == [320.0]

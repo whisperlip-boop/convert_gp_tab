@@ -700,6 +700,322 @@ def mark_from_notation(bars: list, notes: list[Note], sn: float) -> None:
             e.mark = RhythmMark(value, dots, None, False, 1.0, False, staff=True)
 
 
+def head_shape(mask: np.ndarray, x: float, y: float, sn: float) -> tuple[str, float]:
+    """Shape of the notehead centred near (x, y) (WP5: harmonics are printed as diamonds): stems and staff/ledger lines
+    (runs >= SHAPE_RUN_S) are removed, a row a line crossed is rebuilt from the clean rows next to it (their union, so
+    a diamond point lying on a line keeps its tip), and the head is filled by its convex hull (hollow heads too).
+    Pointedness = mean height of its outer SHAPE_ENDS columns / its height: a diamond ends in points (low), an oval,
+    tilted or not, does not.
+
+    Returns:
+        (shape, pointedness): shape "diamond" / "oval" / "unsure" (between DIAMOND_MAX and OVAL_MIN), or "" when no
+        head-sized blob (SHAPE_SIZE_S) is there (a beam corner, a clef piece) - "" is never a diamond.
+    """
+    h, w = mask.shape
+    reach = layout.SHAPE_RUN_S + 2.5            # a stem is longer than a head: look far enough to see it whole
+    ty0, ty1 = max(0, int(y - reach * sn)), min(h, int(y + reach * sn) + 1)
+    x0, x1 = max(0, int(x - 2 * sn)), min(w, int(x + 2 * sn) + 1)
+    tall = mask[ty0:ty1, x0:x1].astype(np.uint8)
+    if tall.size == 0:
+        return "", 0.0
+    k = ink.odd(layout.SHAPE_RUN_S * sn)
+    vertical = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((k, 1), np.uint8))
+    lines = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((1, k), np.uint8))
+    clean = tall & (1 - vertical) & (1 - lines)
+    cx, cy = x - x0, y - ty0
+    crossed = np.where(lines[:, max(0, int(cx - 0.7 * sn)):int(cx + 0.7 * sn) + 1].any(axis=1))[0]
+    kept = np.setdiff1d(np.arange(clean.shape[0]), crossed)
+    rebuilt = clean.copy()
+    for r in crossed:
+        above, below = kept[kept < r], kept[kept > r]
+        rebuilt[r] = (clean[above[-1]] if len(above) else 0) | (clean[below[0]] if len(below) else 0)
+    r0 = max(0, int(cy - layout.SHAPE_HALF_S * sn))
+    win = rebuilt[r0:int(cy + layout.SHAPE_HALF_S * sn) + 1]
+    n, labels, _, _ = cv2.connectedComponentsWithStats(win, connectivity=8)
+    c = cy - r0
+    core = labels[max(0, int(c - 0.3 * sn)):int(c + 0.3 * sn) + 1, max(0, int(cx - 0.5 * sn)):int(cx + 0.5 * sn) + 1]
+    counts = np.bincount(core.ravel(), minlength=n)
+    counts[0] = 0
+    if n < 2 or counts.max() == 0:
+        return "", 0.0
+    # heads are convex: the hull fills a hollow head and bridges the gap a removed stem leaves in its outline
+    solid = np.zeros_like(labels, np.uint8)
+    cv2.fillConvexPoly(solid, cv2.convexHull(cv2.findNonZero((labels == counts.argmax()).astype(np.uint8))), 1)
+    bx, by, bw, bh = cv2.boundingRect(solid)
+    (w_lo, w_hi), (h_lo, h_hi) = layout.SHAPE_SIZE_S
+    if not (w_lo * sn <= bw <= w_hi * sn and h_lo * sn <= bh <= h_hi * sn):
+        return "", 0.0
+    heights = solid[by:by + bh, bx:bx + bw].sum(axis=0) / bh
+    e = max(1, int(round(layout.SHAPE_ENDS * bw)))
+    pointed = float((heights[:e].mean() + heights[-e:].mean()) / 2)
+    if pointed <= layout.DIAMOND_MAX:
+        return "diamond", pointed
+    return ("oval" if pointed >= layout.OVAL_MIN else "unsure"), pointed
+
+
+def mark_heads(bars: list, notes: list[Note], sn: float, mask: np.ndarray) -> None:
+    """WP5: the staff head over each parenthesised fret, on its RawNote.head - "diamond" if a head of the TAB
+    column (`_column`) is a diamond (a harmonic, never a tie; pipeline.check_ties), else "unsure" if one is unsure,
+    else "" (the tie rule decides). Only columns with a parenthesised fret are measured."""
+    for bar in bars:
+        for e in bar.events:
+            parens = [n for n in e.notes if n.tie_dest]
+            if not parens:
+                continue
+            shapes = [(head_shape(mask, nt.x, nt.y, sn), nt) for nt in _column(notes, e.x, sn)]
+            for (shape, pointed), nt in shapes:
+                log.debug("x=%.0f: head at (%.0f, %.0f) %s (pointedness %.2f)", e.x, nt.x, nt.y,
+                          shape or "not head-sized", pointed)
+            found = {shape for (shape, _), _ in shapes}
+            head = "diamond" if "diamond" in found else "unsure" if "unsure" in found else ""
+            for n in parens:
+                n.head = head
+
+
+def strum_arrows(read: SystemRead, bars: list[RawBar], mask: np.ndarray) -> None:
+    """WP7: a strum / arpeggio arrow drawn inside the TAB staff onto the chord to its right (RawEvent.brush). The
+    arrow is a vertical line that is no barline, crosses ARROW_STRINGS string lines, ends within ARROW_OUT_S of the
+    outer lines and passes one of them by ARROW_LEAVE_S, with a head at exactly one end (rows ARROW_HEAD_W_S wide,
+    narrowing to a tip) and a plain line at the other. Head at the top (towards the high strings) = "down", at the
+    bottom = "up" (GP8 Brush; the user's GP8-corrected chauchau bar 120 has the top head as Brush Down). A line that
+    passes the line gates without exactly one clear head, or an arrow with no chord of >= 2 notes within ARROW_X_S
+    to its right, is a [note] WARNING (Notes to check) and not converted."""
+    system = read.system
+    s = system.s
+    ys = system.string_y
+    top, bottom = ys[0], ys[-1]
+    y0 = max(0, int(top - (layout.ARROW_OUT_S + 1) * s))
+    y1 = min(mask.shape[0], int(bottom + (layout.ARROW_OUT_S + 1) * s) + 1)
+    x0, x1 = max(0, system.x0), min(mask.shape[1], system.x1 + 1)
+    band = mask[y0:y1, x0:x1].astype(np.uint8)
+    vertical = cv2.morphologyEx(band, cv2.MORPH_OPEN, np.ones((int(np.ceil(layout.STEM_OPEN_S * s)), 1), np.uint8))
+    n, _, st, _ = cv2.connectedComponentsWithStats(vertical, connectivity=8)
+    events = [e for bar in bars for e in bar.events]
+    for k in range(1, n):
+        lx, ly, lw, lh = (int(v) for v in st[k, :4])
+        a, b = ly + y0, ly + lh + y0                  # page rows of the line
+        if lw > layout.STEM_MAX_W_S * s or any(lx + x0 < right + layout.BARLINE_PAD_S * s
+                                                and left - layout.BARLINE_PAD_S * s < lx + lw + x0
+                                                for left, right in system.barlines):
+            continue
+        if (sum(a <= y <= b for y in ys) < layout.ARROW_STRINGS or a < top - layout.ARROW_OUT_S * s
+                or b > bottom + layout.ARROW_OUT_S * s
+                or not (a <= top - layout.ARROW_LEAVE_S * s or b >= bottom + layout.ARROW_LEAVE_S * s)):
+            continue
+        x = lx + x0 + lw / 2
+        ends = [_arrow_end(band, ly, lx, lw, ys, y0, s, +1), _arrow_end(band, ly + lh - 1, lx, lw, ys, y0, s, -1)]
+        log.debug("%s: vertical line in the staff rows %d-%d, ends %s", read.at(x), a, b, ends)
+        if sorted(ends) != ["head", "tail"]:
+            log.warning("%s: [note] vertical line across the staff (strum arrow?) without one clear arrowhead "
+                        "(ends: %s); not converted", read.at(x), ", ".join(ends))
+            continue
+        brush = "down" if ends[0] == "head" else "up"
+        right = [e for e in events if e.kind == "notes" and len(e.notes) >= 2 and 0 < e.x - x <= layout.ARROW_X_S * s]
+        if not right:
+            log.warning("%s: [note] strum arrow ('%s') with no chord right of it; not converted", read.at(x), brush)
+            continue
+        event = min(right, key=lambda e: e.x - x)
+        event.brush = brush
+        log.info("%s: strum arrow '%s' on the chord at x=%.0f", read.at(x), brush, event.x)
+
+
+def _arrow_end(band: np.ndarray, row: int, lx: int, lw: int, ys: list[float], y0: int, s: float, step: int) -> str:
+    """One end of a vertical line (its end row, `step` +1 = going down from the top end): "head" when the ink run
+    through the line is ARROW_HEAD_W_S wide in the rows near the end and narrower at the tip, "tail" when no row is
+    that wide (a digit touching the line end is narrower: chauchau bar 120), else "unclear". Rows on a string line are skipped (the line is a full
+    row of ink)."""
+    widths = []
+    for r in range(row, row + step * int(np.ceil(layout.ARROW_HEAD_S * s)), step):
+        if not 0 <= r < band.shape[0] or any(abs(r + y0 - y) <= 1.5 for y in ys):
+            continue
+        line = band[r]
+        c0, c1 = lx, lx + lw
+        while c0 > 0 and line[c0 - 1]:
+            c0 -= 1
+        while c1 < line.size and line[c1]:
+            c1 += 1
+        widths.append(c1 - c0 if line[lx:lx + lw].any() else 0)
+    if not widths:
+        return "unclear"
+    lo, hi = layout.ARROW_HEAD_W_S
+    wide = max(widths)
+    if wide < lo * s:
+        return "tail"
+    tip = widths[:max(1, len(widths) // 6)]
+    if lo * s <= wide <= hi * s and max(tip) < wide and widths.index(wide) > 0:
+        return "head"
+    return "unclear"
+
+
+def read_hairpins(read: SystemRead, bars: list[RawBar], mask: np.ndarray) -> None:
+    """WP8: hairpins under the TAB onto the events within their x extent (+- HAIRPIN_PAD_S; RawEvent.hairpin). A
+    hairpin is one ink component within HAIRPIN_REACH_S below the bottom line, at least HAIRPIN_W_S long and
+    HAIRPIN_H_S open, whose top and bottom edges are each straight (HAIRPIN_FIT_PX) and meet at one end (HAIRPIN_TIP x
+    the opening): closed at the left = "Crescendo", at the right = "Decrescendo". Beams and staff lines do not open,
+    ties and slurs curve, an accent is short. A hairpin-shaped component with no event under it is a [note] WARNING,
+    as is a pair of lines that diverge but meet at neither end (_open_hairpin_parts)."""
+    system = read.system
+    s = system.s
+    bottom = system.string_y[-1]
+    y0, y1 = int(bottom + 1), min(mask.shape[0], int(bottom + layout.HAIRPIN_REACH_S * s) + 1)
+    x0, x1 = max(0, system.x0), min(mask.shape[1], system.x1 + 1)
+    band = mask[y0:y1, x0:x1].astype(np.uint8)
+    n, labels, st, _ = cv2.connectedComponentsWithStats(band, connectivity=8)
+    events = [e for bar in bars for e in bar.events]
+    lines: list[tuple[int, int, float, float]] = []     # thin straight strokes: x from, x to, y at each end
+    for k in range(1, n):
+        lx, ly, lw, lh = (int(v) for v in st[k, :4])
+        if lw >= layout.HAIRPIN_W_S * s and ly > 0:
+            ends = _thin_line(labels[ly:ly + lh, lx:lx + lw] == k, s)
+            if ends is not None:
+                lines.append((lx, lx + lw, ly + ends[0], ly + ends[1]))
+        if lw < layout.HAIRPIN_W_S * s or not layout.HAIRPIN_H_S[0] * s <= lh <= layout.HAIRPIN_H_S[1] * s:
+            continue
+        kind = _hairpin_kind(labels[ly:ly + lh, lx:lx + lw] == k)
+        if kind is None:
+            continue
+        a, b = lx + x0, lx + lw + x0
+        under = [e for e in events if a - layout.HAIRPIN_PAD_S * s <= e.x <= b + layout.HAIRPIN_PAD_S * s]
+        if not under:
+            log.warning("%s: [note] %s hairpin with no note or rest over it; not converted", read.at((a + b) / 2),
+                        kind.lower())
+            continue
+        for e in under:
+            e.hairpin = kind
+        log.info("%s: %s hairpin x=%d-%d over %d events", read.at((a + b) / 2), kind.lower(), a, b, len(under))
+    _open_hairpin_parts(read, lines, x0)
+
+
+def _open_hairpin_parts(read: SystemRead, lines: list[tuple[int, int, float, float]], x0: int) -> None:
+    """cr-final m3: two thin straight lines over the same x range that diverge (the narrow end <= HAIRPIN_OPEN x the
+    wide one, the wide end HAIRPIN_H_S open) but meet at neither end are the part of a hairpin continued from or
+    onto another system: not converted (GP8 has one hairpin per beat run; which system it belongs to is not read),
+    but a [note] WARNING so 'Notes to check' lists it instead of it being dropped silently."""
+    s = read.system.s
+    used: set[int] = set()
+    for i, (a1, b1, l1, r1) in enumerate(lines):
+        for j in range(i + 1, len(lines)):
+            a2, b2, l2, r2 = lines[j]
+            a, b = max(a1, a2), min(b1, b2)
+            if i in used or j in used or b - a < 0.9 * min(b1 - a1, b2 - a2):
+                continue
+            at_a = abs((l2 + (r2 - l2) * (a - a2) / (b2 - a2)) - (l1 + (r1 - l1) * (a - a1) / (b1 - a1)))
+            at_b = abs((l2 + (r2 - l2) * (b - a2) / (b2 - a2)) - (l1 + (r1 - l1) * (b - a1) / (b1 - a1)))
+            narrow, wide = min(at_a, at_b), max(at_a, at_b)
+            if (layout.HAIRPIN_TIP * wide < narrow <= layout.HAIRPIN_OPEN * wide
+                    and layout.HAIRPIN_H_S[0] * s <= wide <= layout.HAIRPIN_H_S[1] * s):
+                used |= {i, j}
+                log.warning("%s: [note] hairpin part open at both ends x=%d-%d (continued from or onto another "
+                            "system?); not converted", read.at(x0 + (a + b) / 2), x0 + a, x0 + b)
+
+
+def _thin_line(blob: np.ndarray, s: float) -> tuple[float, float] | None:
+    """(y at the left end, y at the right end) of a component that is one thin straight stroke (every column inked,
+    at most HAIRPIN_LINE_S thick, its centre within HAIRPIN_FIT_PX of a fitted line), else None."""
+    h, w = blob.shape
+    cols = [np.flatnonzero(blob[:, c]) for c in range(w)]
+    if any(c.size == 0 for c in cols) or max(c[-1] - c[0] + 1 for c in cols) > layout.HAIRPIN_LINE_S * s:
+        return None
+    xs = np.arange(w, dtype=float)
+    mid = np.array([(c[0] + c[-1]) / 2 for c in cols])
+    coef = np.polyfit(xs, mid, 1)
+    if np.sqrt(np.mean((mid - np.polyval(coef, xs)) ** 2)) > layout.HAIRPIN_FIT_PX:
+        return None
+    return float(np.polyval(coef, 0)), float(np.polyval(coef, w - 1))
+
+
+def _hairpin_kind(blob: np.ndarray) -> str | None:
+    """'Crescendo' / 'Decrescendo' for a hairpin-shaped component (read_hairpins), else None."""
+    h, w = blob.shape
+    cols = [np.flatnonzero(blob[:, c]) for c in range(w)]
+    xs = np.array([c for c in range(w) if cols[c].size])
+    if xs.size < 0.9 * w:
+        return None
+    tops = np.array([cols[c][0] for c in xs], float)
+    bots = np.array([cols[c][-1] for c in xs], float)
+    for edge in (tops, bots):
+        fit = np.polyval(np.polyfit(xs, edge, 1), xs)
+        if np.sqrt(np.mean((edge - fit) ** 2)) > layout.HAIRPIN_FIT_PX:
+            return None
+    e = max(1, int(0.05 * w))
+    left, right = float(np.mean(bots[:e] - tops[:e])), float(np.mean(bots[-e:] - tops[-e:]))
+    if left <= layout.HAIRPIN_TIP * right:
+        return "Crescendo"
+    if right <= layout.HAIRPIN_TIP * left:
+        return "Decrescendo"
+    return None
+
+
+def read_slides(read: SystemRead, bars: list[RawBar], mask: np.ndarray) -> None:
+    """WP8: an unexplained mark (recognize, pieces within MARK_MERGE_S merged) that is a slide into the note right of
+    it sets that note's RawNote.slide and is no longer unexplained: one straight stroke (SLIDE_FIT_S) SLIDE_LEN_S long
+    at SLIDE_ANGLE to the lines, with a note within SLIDE_X_S right of it on the string nearest its centre and none
+    just left of it on that string. Rising to the right = slide in from below (Flags 16, chauchau), falling = from
+    above (32). A stroke between two notes (a slide from one to the other) is left unexplained, as are all others;
+    each decision is logged at DEBUG."""
+    system = read.system
+    s = system.s
+    ys = system.string_y
+    gap = layout.MARK_MERGE_S * s
+    for bar in bars:
+        groups: list[list[tuple[float, float, int, int]]] = []
+        for m in sorted((m for m in read.marks if m[0] in bar.unexplained), key=lambda m: m[0]):
+            if groups and m[0] - m[2] / 2 - max(g[0] + g[2] / 2 for g in groups[-1]) <= gap:
+                groups[-1].append(m)
+            else:
+                groups.append([m])
+        for group in groups:
+            x0 = int(min(m[0] - m[2] / 2 for m in group)) - 1
+            x1 = int(np.ceil(max(m[0] + m[2] / 2 for m in group))) + 2
+            y0 = int(min(m[1] - m[3] / 2 for m in group)) - 1
+            y1 = int(np.ceil(max(m[1] + m[3] / 2 for m in group))) + 2
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            flags, why = _slide_flags(mask, x0, y0, x1, y1, ys, s)
+            if not flags:
+                log.debug("%s: mark %d-%d is no slide (%s)", read.at(cx), x0, x1, why)
+                continue
+            line = int(np.argmin([abs(cy - y) for y in ys]))
+            string = len(ys) - 1 - line                 # GP numbering: the top line is string 5
+            on = [(e, n) for e in bar.events if e.kind == "notes" for n in e.notes if n.string == string]
+            right = [(e, n) for e, n in on if 0 < e.x - cx <= layout.SLIDE_X_S * s]
+            left = [(e, n) for e, n in on if 0 < cx - e.x <= layout.SLIDE_X_S * s]
+            if not right or left:
+                log.debug("%s: slide-shaped mark %d-%d %s; left unexplained", read.at(cx), x0, x1,
+                          "between two notes" if right else "with no note right of it")
+                continue
+            event, note = min(right, key=lambda en: en[0].x)
+            note.slide = flags
+            bar.unexplained = [x for x in bar.unexplained if not x0 <= x <= x1]
+            log.info("%s: slide into fret %d on string %d (flags %d)", read.at(cx), note.fret, string, flags)
+
+
+def _slide_flags(mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, ys: list[float], s: float) -> tuple[int, str]:
+    """(16 rising / 32 falling, "") for one straight slide stroke in the box (string-line rows left out), else
+    (0, reason)."""
+    crop = mask[max(0, y0):y1, max(0, x0):x1]
+    pts = np.argwhere(crop)
+    if len(pts) < 5:
+        return 0, "too little ink"
+    rows = pts[:, 0] + max(0, y0)
+    pts = pts[np.array([all(abs(r - y) > 1.5 for y in ys) for r in rows])].astype(float)
+    if len(pts) < 5:
+        return 0, "only line ink"
+    centre = pts.mean(axis=0)
+    _, sv, vt = np.linalg.svd(pts - centre, full_matrices=False)
+    dy, dx = vt[0]
+    along = (pts - centre) @ vt[0]
+    length = float(along.max() - along.min())
+    rms = float(sv[1] / np.sqrt(len(pts)))
+    angle = float(np.degrees(np.arctan2(abs(dy), abs(dx))))
+    if not layout.SLIDE_LEN_S[0] * s <= length <= layout.SLIDE_LEN_S[1] * s:
+        return 0, f"length {length / s:.2f} s"
+    if not layout.SLIDE_ANGLE[0] <= angle <= layout.SLIDE_ANGLE[1]:
+        return 0, f"angle {angle:.0f}"
+    if rms > layout.SLIDE_FIT_S * s:
+        return 0, f"not straight (rms {rms / s:.2f} s)"
+    return (16 if dy * dx < 0 else 32), ""      # image y grows downward: rising to the right = dy and dx of opposite sign
+
+
 DOT_FACTOR = {0: 1.0, 1: 1.5, 2: 1.75}
 SIXTEENTHS = {4: 4, 8: 2, 16: 1, 32: 0.5}     # stem value -> 16ths
 

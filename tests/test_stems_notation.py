@@ -180,3 +180,50 @@ def test_a_beam_or_flag_end_is_never_read_as_a_head() -> None:
     assert [nt.value for nt in notes if nt.x < 800] == [16, 16, 16, 16, 8, 8, 16]      # one Note per stem
     assert not any(stems._held(notes, x, SN) for x in (150, 181, 212, 243, 400, 460, 650))
     assert stems.notation_value(notes, 872, SN) is None
+
+
+def _diamond(img: np.ndarray, x: int, step: int, filled: bool = True) -> None:
+    """A diamond (harmonic) notehead at x on staff step `step`, up-stem from its right point (interstellar's shape:
+    about 1.25 x 1.05 sn)."""
+    y = int(round(TOP + 4 * SN - step * SN / 2))
+    hw, hh = int(0.62 * SN), int(0.52 * SN)
+    pts = np.array([[x - hw, y], [x, y - hh], [x + hw, y], [x, y + hh]], np.int32)
+    if filled:
+        cv2.fillPoly(img, [pts], 1)
+    else:
+        cv2.polylines(img, [pts], True, 1, 2)
+    cv2.line(img, (x + hw + 1, y), (x + hw + 1, int(y - 3.5 * SN)), 1, 2)   # touching the right point
+
+
+def test_diamond_heads_are_told_from_filled_and_hollow_ovals() -> None:
+    """WP5 (interstellar bars 60-67): filled and hollow diamonds read as "diamond", filled and hollow (tilted) ovals
+    as "oval" - on a staff line and in a space alike; the pointedness margin lies between them."""
+    img = _canvas()
+    _diamond(img, 150, 6)                           # on a line
+    _diamond(img, 300, 5)                           # in a space
+    _diamond(img, 450, 6, filled=False)
+    _diamond(img, 600, 5, filled=False)
+    _note(img, 750, 6, up=True)
+    _note(img, 900, 5, up=True)
+    _note(img, 1000, 6, up=True, filled=False)
+    _note(img, 1100, 5, up=True, filled=False)
+    mask = img.astype(bool)
+    heads = stems.read_notation(mask, _system())
+    got = {x: stems.head_shape(mask, nt.x, nt.y, SN)[0] for x in (150, 300, 450, 600, 750, 900, 1000, 1100)
+           for nt in stems._column(heads, x, SN)}
+    assert got == {150: "diamond", 300: "diamond", 450: "diamond", 600: "diamond",
+                   750: "oval", 900: "oval", 1000: "oval", 1100: "oval"}
+
+
+def test_a_parenthesised_fret_records_the_diamond_over_its_column() -> None:
+    """WP5: mark_heads measures only columns with a parenthesised fret; a diamond anywhere in the column wins over
+    an oval of another voice (interstellar bar 61: the bass oval under the harmonic)."""
+    img = _canvas()
+    _diamond(img, 150, 6)
+    _note(img, 150, -4, up=False, filled=False, dots=1)       # bass dotted half in the same column
+    _note(img, 450, 6, up=True)
+    heads = stems.read_notation(img.astype(bool), _system())
+    harmonic = RawEvent(150, "notes", [RawNote(3, 2, False, True, None), RawNote(0, 1, False, False, None)])
+    tied = RawEvent(450, "notes", [RawNote(3, 2, False, True, None)])
+    stems.mark_heads([RawBar(0, 0, 0, 40, 1160, [harmonic, tied], [], [])], heads, SN, img.astype(bool))
+    assert [n.head for n in harmonic.notes] == ["diamond", ""] and tied.notes[0].head == ""

@@ -9,9 +9,10 @@ import os
 import re
 import zipfile
 from collections.abc import Callable
+from fractions import Fraction
 from pathlib import Path
 
-from .model import Beat, Note, Score
+from .model import Bar, Beat, Note, Score
 from .paths import resource
 
 log = logging.getLogger(__name__)
@@ -20,10 +21,12 @@ TEMPLATE = resource("gp8tab", "resources", "template.gp")
 GPIF_NAME = "Content/score.gpif"
 
 OPEN_MIDI = (40, 45, 50, 55, 59, 64)  # standard tuning, GP string 0 = low E
+TUNING_NAMES = {0: "Standard", -1: "Tune down 1/2 step"}    # uniform shift -> staff tuning name (as GP8 writes it)
 STEPS = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 NOT_PLAYED = 4294967295  # GP8 marks an unplayed string in a chord Fingering with this fret
 MAX_FRET = 24  # the template staff has FretCount 24
 NOTE_VALUE = {1: "Whole", 2: "Half", 4: "Quarter", 8: "Eighth", 16: "16th", 32: "32nd"}
+DOT_LENGTH = {0: Fraction(1), 1: Fraction(3, 2), 2: Fraction(7, 4)}
 
 
 def write(score: Score, out_path: Path) -> None:
@@ -66,6 +69,7 @@ def build_gpif(score: Score, template: str) -> str:
                      lambda m: f"{m[1]}{score.tempo_bpm:g} 2{m[2]}", text)
 
     text = _set_capo(score.capo, text)
+    text = _set_tuning(score.tuning, text)
 
     chord_ids = _chord_ids(score)
     text = _emit_chord_diagrams(chord_ids, text)
@@ -83,6 +87,20 @@ def _set_capo(capo: int, text: str) -> str:
     if capo == 0:
         return text
     return _sub_once(r'(<Property name="CapoFret">\s*<Fret>)\d+(</Fret>)', lambda m: f"{m[1]}{capo}{m[2]}", text)
+
+
+def _set_tuning(tuning: int, text: str) -> str:
+    """Staff Tuning pitches and tuning name for a uniform shift (form as in the user's GP8-corrected chauchau file,
+    "Tune down 1/2 step"); the notes' pitches shift with it (_note_xml). Standard leaves the template as is."""
+    if tuning not in TUNING_NAMES:
+        raise ValueError(f"Tuning shift {tuning} has no known GP8 encoding")
+    if tuning == 0:
+        return text
+    pitches = " ".join(str(m + tuning) for m in OPEN_MIDI)
+    text = _sub_once(r"(<Property name=\"Tuning\">\s*<Pitches>)[^<]*(</Pitches>)", lambda m: f"{m[1]}{pitches}{m[2]}",
+                     text)
+    return _sub_once(r"(<Property name=\"TuningFlat\">.*?</Property>\s*<Name><!\[CDATA\[)Standard(\]\]></Name>)",
+                     lambda m: f"{m[1]}{TUNING_NAMES[tuning]}{m[2]}", text)
 
 
 def _sub_once(pattern: str, repl: Callable[[re.Match], str], text: str) -> str:
@@ -146,10 +164,10 @@ def _dot_xml(dots: int) -> list[str]:
 
 
 def _stroke_xml(stroke: str | None) -> list[str]:
-    """Down/up stroke as a Brush beat property. The XProperties GP8 adds (brush duration) are omitted."""
+    """Down/up pick mark as a PickStroke beat property (as in the user's GP8-corrected files; Brush would strum)."""
     if not stroke:
         return []
-    return ['<Property name="Brush">', f"<Direction>{stroke.capitalize()}</Direction>", "</Property>"]
+    return ['<Property name="PickStroke">', f"<Direction>{stroke.capitalize()}</Direction>", "</Property>"]
 
 
 def _body_xml(score: Score, chord_ids: dict[str, tuple[int, Beat]]) -> str:
@@ -159,15 +177,16 @@ def _body_xml(score: Score, chord_ids: dict[str, tuple[int, Beat]]) -> str:
     beat_id = note_id = 0
     for bar_id, bar in enumerate(score.bars):
         master += ["<MasterBar>", "<Key>", "<AccidentalCount>0</AccidentalCount>", "<Mode>Major</Mode>",
-                   "<TransposeAs>Sharps</TransposeAs>", "</Key>", f"<Time>{bar.time_sig[0]}/{bar.time_sig[1]}</Time>",
-                   f"<Bars>{bar_id}</Bars>", "</MasterBar>"]
+                   "<TransposeAs>Sharps</TransposeAs>", "</Key>", f"<Time>{bar.time_sig[0]}/{bar.time_sig[1]}</Time>"]
+        master += _fermatas_xml(bar)
+        master += [f"<Bars>{bar_id}</Bars>", "</MasterBar>"]
         bars += [f'<Bar id="{bar_id}">', "<Clef>G2</Clef>", f"<Voices>{bar_id} -1 -1 -1</Voices>", "</Bar>"]
         voice_beats = []
         for beat in bar.beats:
             rhythm_id = rhythms.setdefault((beat.value, beat.dots), len(rhythms))
             note_ids = []
             for note in beat.notes:
-                notes += _note_xml(note_id, note)
+                notes += _note_xml(note_id, note, score.tuning)
                 note_ids.append(str(note_id))
                 note_id += 1
             beats.append(f'<Beat id="{beat_id}">')
@@ -175,14 +194,21 @@ def _body_xml(score: Score, chord_ids: dict[str, tuple[int, Beat]]) -> str:
             beats += [f'<Rhythm ref="{rhythm_id}" />',
                       "<TransposedPitchStemOrientation>Undefined</TransposedPitchStemOrientation>",
                       "<ConcertPitchStemOrientation>Undefined</ConcertPitchStemOrientation>"]
+            if beat.hairpin:
+                beats.append(f"<Hairpin>{beat.hairpin}</Hairpin>")   # before Notes, as in the user's GP8 file
             beats += _chord_ref_xml(beat, chord_ids)
+            if beat.slashed:
+                beats.append("<Slashed />")     # right before Notes, as in the user's GP8-corrected file
             if note_ids:
                 beats.append(f"<Notes>{' '.join(note_ids)}</Notes>")
             beats.append("<Properties>")
+            beats += _brush_xml(beat.brush)
             beats += _stroke_xml(beat.stroke)
             beats += ['<Property name="PrimaryPickupVolume">', "<Float>0.500000</Float>", "</Property>",
                       '<Property name="PrimaryPickupTone">', "<Float>0.500000</Float>", "</Property>",
-                      "</Properties>", "</Beat>"]
+                      "</Properties>"]
+            beats += _brush_extra_xml(beat.brush)
+            beats.append("</Beat>")
             voice_beats.append(str(beat_id))
             beat_id += 1
         voices += [f'<Voice id="{bar_id}">', f"<Beats>{' '.join(voice_beats)}</Beats>", "</Voice>"]
@@ -199,21 +225,57 @@ def _body_xml(score: Score, chord_ids: dict[str, tuple[int, Beat]]) -> str:
     return "\n".join(parts)
 
 
-def _note_xml(note_id: int, note: Note) -> list[str]:
-    midi = OPEN_MIDI[note.string] + note.fret
+def _fermatas_xml(bar: Bar) -> list[str]:
+    """MasterBar Fermatas (as in the user's GP8-corrected chauchau bar 120: Type Medium, Length 0.5), one per beat
+    with a fermata, at the beat's offset from the bar start in quarter notes ("0/1" = the first beat; "I see the
+    light" bar 36, eighths then quarters, has 1/1 3/2 2/1 3/1 on its beats 3-6)."""
+    out, onset = [], Fraction(0)
+    for beat in bar.beats:
+        if beat.fermata:
+            out += ["<Fermata>", "<Type>Medium</Type>", f"<Offset>{onset.numerator}/{onset.denominator}</Offset>",
+                    "<Length>0.5</Length>", "</Fermata>"]
+        onset += Fraction(4, beat.value) * DOT_LENGTH[beat.dots]
+    return ["<Fermatas>"] + out + ["</Fermatas>"] if out else []
+
+
+def _brush_xml(brush: str | None) -> list[str]:
+    """Strum / arpeggio arrow as a Brush beat property (as in the user's GP8-corrected chauchau file, bar 120)."""
+    if brush is None:
+        return []
+    return ['<Property name="Brush">', f"<Direction>{brush.capitalize()}</Direction>", "</Property>"]
+
+
+def _brush_extra_xml(brush: str | None) -> list[str]:
+    """The XProperties GP8 wrote with that Brush (copied from the same file; brush duration settings)."""
+    if brush is None:
+        return []
+    return ["<XProperties>", '<XProperty id="687935489">', "<Int>119</Int>", "</XProperty>",
+            '<XProperty id="687935490">', "<Float>1</Float>", "</XProperty>", "</XProperties>"]
+
+
+def _note_xml(note_id: int, note: Note, tuning: int = 0) -> list[str]:
+    midi = OPEN_MIDI[note.string] + tuning + note.fret
     name = STEPS[midi % 12]
     step, acc = name[0], name[1:]
     octave = midi // 12
     out = [f'<Note id="{note_id}">']
+    if note.ghost:      # first child, as in the user's GP8-corrected file (order next to Tie not confirmed in GP8)
+        out.append("<AntiAccent>Normal</AntiAccent>")
     if note.tie_origin or note.tie_dest:
         out.append(f'<Tie origin="{str(note.tie_origin).lower()}" destination="{str(note.tie_dest).lower()}" />')
     out += ["<InstrumentArticulation>0</InstrumentArticulation>", "<Properties>",
             '<Property name="ConcertPitch">',
             f"<Pitch><Step>{step}</Step><Accidental>{acc}</Accidental><Octave>{octave}</Octave></Pitch></Property>",
-            '<Property name="Fret">', f"<Fret>{note.fret}</Fret>", "</Property>",
-            '<Property name="Midi">', f"<Number>{midi}</Number>", "</Property>"]
+            '<Property name="Fret">', f"<Fret>{note.fret}</Fret>", "</Property>"]
+    if note.hopo_dest:      # between Fret and Midi, as in the user's GP8-corrected chauchau bars 80/84
+        out += ['<Property name="HopoDestination">', "<Enable />", "</Property>"]
+    if note.hopo_origin:
+        out += ['<Property name="HopoOrigin">', "<Enable />", "</Property>"]
+    out += ['<Property name="Midi">', f"<Number>{midi}</Number>", "</Property>"]
     if note.dead:
         out += ['<Property name="Muted">', "<Enable />", "</Property>"]
+    if note.slide:          # between Midi/Muted and String, as in the user's GP8-corrected chauchau file
+        out += ['<Property name="Slide">', f"<Flags>{note.slide}</Flags>", "</Property>"]
     out += ['<Property name="String">', f"<String>{note.string}</String>", "</Property>",
             '<Property name="TransposedPitch">',
             f"<Pitch><Step>{step}</Step><Accidental>{acc}</Accidental><Octave>{octave + 1}</Octave></Pitch></Property>",

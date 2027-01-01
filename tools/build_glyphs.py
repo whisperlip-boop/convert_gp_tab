@@ -29,7 +29,7 @@ SOURCES_DIR = Path(__file__).resolve().parent / "glyph_sources"
 DISTINCT_MAX = 0.995            # rows of one source and label more similar than this are stored once
 HIGH, LOW = set("56789"), set("01234")
 FONT_GATE_FAMILIES = 3          # leave-one-font-out is a gate only for groups rendered from this many families
-TEXT_GROUPS = {"chord", "meta", "stroke", "meter"}     # ADR 0005: gated on whole chord names / readings (tests), not per font
+TEXT_GROUPS = {"chord", "meta", "stroke", "meter", "tune"}     # ADR 0005: gated on whole chord names / readings (tests), not per font
 FRET_LABELS = {*"0123456789", "X", "(", ")"}   # leave-one-video-out scores these (architecture §8 WP4: real fret crops)
 
 
