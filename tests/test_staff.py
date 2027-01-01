@@ -189,6 +189,21 @@ def test_seven_equal_lines_warn(caplog: pytest.LogCaptureFixture) -> None:
     assert any(r.levelno == logging.WARNING and "equally spaced" in r.getMessage() for r in caplog.records)
 
 
+def test_dark_ink_on_tinted_page_is_ink_whatever_its_saturation() -> None:
+    """I See The Light: dark ink on a cream page has the page's chroma but HSV S 75-255 (S = chroma / V), so an S
+    gate drops it; a note recoloured by the cursor stays ink; a saturated colour of mid brightness is still not ink."""
+    img = np.full((300, 600, 3), (216, 246, 255), np.uint8)          # cream page: S 39
+    img[150, 50:550] = (110, 140, 156)                               # staff line: S 75, chroma 46
+    img[100:200, 300] = (0, 3, 19)                                   # near-black barline: S 255, chroma 19
+    img[60:70, 250:260] = (171, 83, 81)                              # cursor-blue note head: S 134, chroma 90
+    img[60:70, 100:110] = (0, 0, 200)                                # red mark: S 255, chroma 200
+    img[60:70, 450:460] = (200, 60, 0)                               # blue mark: S 255, chroma 200
+    mask = ink.ink_mask(img, "dark", 20.0)
+    assert mask[150, 60:290].all() and mask[150, 310:540].all()
+    assert mask[105:195, 300].all() and mask[60:70, 250:260].all()
+    assert not mask[60:70, 100:110].any() and not mask[60:70, 450:460].any()
+
+
 @pytest.mark.parametrize("side", [16, 20])
 def test_digit_sized_coloured_blob_is_not_ink(side: int) -> None:
     """Review M2: a saturated mark 0.8-1.0 s wide must not measure itself as background (s = 20)."""

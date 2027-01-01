@@ -31,7 +31,8 @@ def ink_mask(image: np.ndarray, polarity: str, s: float) -> np.ndarray:
     and saturation <= max(INK_SAT_MAX, median saturation in a 3 s window), where c_line is the median contrast on the frame's
     staff-line rows. Smooth or wide background structures (live video, panels) have no top-hat response; coloured ones
     are more saturated than their surroundings. The background term is needed because chroma subsampling gives a
-    1-px white line over coloured video the background's saturation (summer edge line: S 43-62).
+    1-px white line over coloured video the background's saturation (summer edge line: S 43-62). Dark ink is tested by
+    chroma <= max(INK_DARK_CHROMA_MAX, that median) instead of saturation.
 
     Args:
         image: BGR frame.
@@ -48,6 +49,11 @@ def ink_mask(image: np.ndarray, polarity: str, s: float) -> np.ndarray:
     threshold = max(layout.INK_MIN, layout.INK_LINE_RATIO * _line_contrast(contrast))
     sat = np.ascontiguousarray(hsv[..., 1])
     background = np.maximum(_background(sat, s), layout.INK_SAT_MAX)
+    if polarity == "dark":
+        # S = chroma / V rises to 255 as dark ink nears black although the ink adds no colour to the page: judge it by
+        # its chroma (max - min) instead
+        sat = cv2.subtract(hsv[..., 2], image.min(axis=2))
+        background = np.maximum(background, layout.INK_DARK_CHROMA_MAX)
     return (contrast >= threshold) & (sat <= background)
 
 

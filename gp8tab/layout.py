@@ -47,6 +47,9 @@ INK_MIN = 40                         # minimum top-hat contrast of ink
 INK_LINE_RATIO = 0.5                 # ink contrast >= this x the median staff-line contrast of the frame
 INK_SAT_MAX = 40                     # ink is unsaturated (HSV S, OpenCV scale) ...
 INK_SAT_WINDOW_S = 3.0               # ... or no more saturated than the median of this window (digit-sized marks: 0.8-1.0 s)
+INK_DARK_CHROMA_MAX = 128            # dark ink (polarity dark): chroma (max - min) limit. Dark ink on a tinted page keeps
+                                     # the page's chroma while its S reaches 255 (cream page: ink chroma <= 70, S 53-255);
+                                     # notes recoloured by the cursor stay ink (blue: chroma <= 114)
 
 # --- Probe and page segmentation (ADR 0003, architecture §4.2/§6). Areas in units of the probe's digit ink area
 # (A_glyph), times in seconds, sizes in s or frame width.
