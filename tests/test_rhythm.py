@@ -785,3 +785,38 @@ def test_a_ghost_note_stays_a_ghost_note_in_the_bar() -> None:
     events[1].notes[0].ghost = True
     bars = rhythm.to_bars(_bar(events), (4, 4), 100.0, 7, AT)
     assert [(n.fret, n.ghost) for b in bars[0].beats for n in b.notes] == [(3, False), (5, True)]
+
+
+def _grace_events() -> list[RawEvent]:
+    """marlboro bar 3 (ADR 0008): three quarters, 2:0 16th [H] -> grace 2:1 -> 2:0 16th [P], then 3:0 8th."""
+    events = [_ev(100, 4, fret=0, string=4), _ev(400, 4, fret=0, string=4), _ev(700, 4, fret=0, string=4),
+              _ev(1000, 16, fret=0, string=4), _ev(1150, 16, fret=0, string=4), _ev(1300, 8, fret=0, string=3)]
+    events[3].notes[0].hopo_origin = True
+    events[4].grace = RawNote(4, 1, False, False, SURE, hopo_origin=True, hopo_dest=True)
+    events[4].grace_x = 1080
+    events[4].notes[0].hopo_dest = True
+    return events
+
+
+def test_a_grace_is_an_on_beat_32nd_right_before_its_note_and_takes_no_time() -> None:
+    """ADR 0008: the grace rides on the event after it and is written as Beat(grace=True, 32nd) directly before that
+    event's beat; the non-grace beats still sum to 4/4 and keep their lengths."""
+    bars = rhythm.to_bars(_bar(_grace_events()), (4, 4), 100.0, 7, AT)
+    beats = bars[0].beats
+    assert [(b.value, b.grace, [(n.string, n.fret, n.hopo_origin, n.hopo_dest) for n in b.notes]) for b in beats] == [
+        (4, False, [(4, 0, False, False)]), (4, False, [(4, 0, False, False)]), (4, False, [(4, 0, False, False)]),
+        (16, False, [(4, 0, True, False)]), (32, True, [(4, 1, True, True)]), (16, False, [(4, 0, False, True)]),
+        (8, False, [(3, 0, False, False)])]
+    assert sum(beat_len(b) for b in beats if not b.grace) == 16
+
+
+def test_a_grace_whose_note_is_merged_into_another_onset_is_dropped_with_a_warning(caplog) -> None:
+    """ADR 0008 §1.4: when the rhythm plays the grace's event with another onset, the grace is not written; one
+    [note] WARNING names it."""
+    raw = _bar(_grace_events())
+    plan = rhythm._Plan([8, 8, 8, 2, 2, 4], "marks", merged={4: 3})
+    with caplog.at_level(logging.WARNING, logger="gp8tab"):
+        bars = rhythm._beats(raw, plan, (4, 4), 1, WHERE)
+    assert not any(b.grace for b in bars[0].beats)
+    said = [r.getMessage() for r in caplog.records]
+    assert len(said) == 1 and said[0].startswith(f"[note] {WHERE}: grace fret 1 on string 2") and "dropped" in said[0]

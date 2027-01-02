@@ -1148,3 +1148,86 @@ def test_marks_that_are_no_slide_into_a_note_stay_unexplained(stroke: str, notes
     read, bar, mask = _slide_case(stroke, notes_x)
     stems.read_slides(read, [bar], mask)
     assert all(e.notes[0].slide == 0 for e in bar.events) and bar.unexplained == [320.0]
+
+
+# --- ADR 0008: a small grace fret between two notes on its string (marlboro bars 3/7: "0 (1) 0" under an H-P arc) ------
+
+
+def _grace_case(notes: list[tuple[float, int]], arc_piece: bool = False, digit: str = "1"
+                ) -> tuple[SimpleNamespace, SimpleNamespace, np.ndarray]:
+    """A 6-line TAB (s = 32, lines y 100-260) with an Arial `digit` 0.53 s tall centred at (320, 132) on the 2nd line
+    (GP string 4), recorded as one unexplained mark; `notes` = (x, GP string) of notes events. With `arc_piece`, the
+    end of a flat arc on the top line just left of the digit is a second unexplained mark (within MARK_MERGE_S)."""
+    s, ys = 32, [100 + 32 * k for k in range(6)]
+    mask = np.zeros((300, 700), bool)
+    for y in ys:
+        mask[y:y + 2, 50:650] = True
+    font = render_glyphs._font("arial.ttf", render_glyphs._size_for_cap("arial.ttf", round(0.53 * s)))
+    glyph = render_glyphs.tight(render_glyphs.render(digit, font) >= 128).astype(bool)
+    h, w = glyph.shape
+    x0, y0 = 320 - w // 2, 133 - h // 2
+    mask[y0 - 2:y0 + h + 2, x0 - 3:x0 + w + 3] = False      # the TAB's white box around a fret
+    mask[y0:y0 + h, x0:x0 + w] |= glyph
+    marks = [(x0 + w / 2, y0 + h / 2, w, h)]
+    if arc_piece:
+        mask[96:100, x0 - 20:x0 - 4] = True
+        marks.append((x0 - 12.0, 98.0, 16, 4))
+    sy = staff.System([float(y) + 0.5 for y in ys], float(s), 50, 650, [(50, 650)], None, [(48, 50), (650, 652)], [1])
+    events = [recognize.RawEvent(x, "notes", [recognize.RawNote(string, 0, False, False, None)]) for x, string in notes]
+    bar = SimpleNamespace(events=events, unexplained=[m[0] for m in marks])
+    read = SimpleNamespace(system=sy, at=lambda x, line=None: f"x={x:.0f}", marks=marks)
+    return read, bar, mask
+
+
+@pytest.mark.parametrize("arc_piece", [False, True])
+def test_a_small_digit_between_two_notes_on_its_string_is_a_grace_candidate(arc_piece: bool) -> None:
+    """ADR 0008 §1.2 step 1: the small '1' (0.53 s) between two notes on its string rides on the right note as a grace
+    fret; it is taken on its own, not merged with an arc end beside it. Its mark stays unexplained until an H/P arc
+    confirms it (pipeline._settle_graces)."""
+    read, bar, mask = _grace_case([(270.0, 4), (370.0, 4), (450.0, 3)], arc_piece)
+    x = read.marks[0][0]
+    stems.read_graces(read, [bar], mask)
+    left, right, last = bar.events
+    assert left.grace is None and last.grace is None
+    assert (right.grace.string, right.grace.fret, right.grace.match.confident, right.grace_x) == (4, 1, True, x)
+    assert bar.unexplained == [m[0] for m in read.marks]
+
+
+@pytest.mark.parametrize("notes", [[(270.0, 4), (370.0, 3)], [(270.0, 3), (370.0, 4)], [(370.0, 4)],
+                                   [(270.0, 4), (300.0, 3), (370.0, 4)]])
+def test_a_small_digit_without_a_same_string_note_right_before_and_after_is_no_grace(notes) -> None:
+    """ADR 0008 guards: the notes on each side must both be on the digit's string, with no event between them."""
+    read, bar, mask = _grace_case(notes)
+    stems.read_graces(read, [bar], mask)
+    assert all(e.grace is None for e in bar.events) and bar.unexplained == [read.marks[0][0]]
+
+
+def test_settle_drops_an_unconfirmed_grace_and_keeps_a_confirmed_one() -> None:
+    """ADR 0008 §1.2 step 5: a candidate no H/P arc confirmed (hopo_dest unset) is gone from its event and
+    `unexplained` is exactly as before read_graces (cr-grace: a second piece with the same centre x, order kept); a
+    confirmed one stays and exactly one occurrence of its x leaves `unexplained`."""
+    from gp8tab import pipeline
+    for confirmed in (False, True):
+        read, bar, mask = _grace_case([(270.0, 4), (370.0, 4), (420.0, 4)])
+        x = read.marks[0][0]
+        bar.unexplained = [x, x, 500.0]
+        stems.read_graces(read, [bar], mask)
+        assert bar.unexplained == [x, x, 500.0] and bar.events[1].grace is not None
+        bar.events[1].grace.hopo_dest = confirmed
+        pipeline._settle_graces([(None, [read], [[bar]])])
+        if confirmed:
+            assert bar.events[1].grace.fret == 1 and bar.events[1].grace_x == x and bar.unexplained == [x, 500.0]
+        else:
+            assert [(e.grace, e.grace_x) for e in bar.events] == [(None, None)] * 3 and bar.unexplained == [x, x, 500.0]
+
+
+@pytest.mark.parametrize("height, digit", [(0.40, "1"), (0.65, "1"), (0.53, "-")])
+def test_a_small_mark_too_short_too_tall_or_no_digit_is_no_grace(height: float, digit: str, monkeypatch) -> None:
+    """ADR 0008 guards: only a mark GRACE_H_S tall (0.45-0.6 s) that reads as a confident digit is a candidate."""
+    read, bar, mask = _grace_case([(270.0, 4), (370.0, 4)])
+    cx, cy, w, h = read.marks[0]
+    read.marks = [(cx, cy, w, round(height * read.system.s))]
+    if digit != "1":
+        monkeypatch.setattr(stems.glyphs, "match", lambda crop, group: glyphs.Match("slash", 0.9, "1", 0.3))
+    stems.read_graces(read, [bar], mask)
+    assert all(e.grace is None for e in bar.events) and bar.unexplained == [cx]

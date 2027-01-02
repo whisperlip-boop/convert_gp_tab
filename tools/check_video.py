@@ -60,7 +60,7 @@ def bars_off_meter(score: Score) -> list[int]:
     """1-based numbers of the bars whose beats do not sum to the meter."""
     off = []
     for i, bar in enumerate(score.bars, 1):
-        lengths = [beat_length(b) for b in bar.beats]
+        lengths = [beat_length(b) for b in bar.beats if not b.grace]     # a grace beat takes no time (ADR 0008)
         if None in lengths or sum(lengths) != Fraction(*bar.time_sig):
             off.append(i)
     return off

@@ -27,11 +27,12 @@ class Beat:
     brush: str | None = None    # "down" | "up": strum / arpeggio arrow (GP8 Brush), apart from pick strokes
     fermata: bool = False       # a fermata over this beat (written on its MasterBar at the beat's offset)
     hairpin: str | None = None  # "Crescendo" | "Decrescendo": the beat lies under a hairpin (GP8 marks every beat)
+    grace: bool = False         # an on-beat grace note (GP8 OnBeat, value 32) before the next beat; takes no time (ADR 0008)
 
 
 @dataclass
 class Bar:
-    beats: list[Beat]           # never empty; durations sum to the time signature
+    beats: list[Beat]           # never empty; non-grace durations sum to the time signature
     time_sig: tuple[int, int] = (4, 4)
     source: str = "marks"       # how the rhythm was resolved: "marks" | "solved" | "spacing" | "empty" (WP5b)
 

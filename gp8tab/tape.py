@@ -159,10 +159,12 @@ def _cross_check(kept: Placed, other: Placed, scale: float, meter: tuple[int, in
     naming both, and the better reading is written: the one whose marks sum to the meter without edits, then the one
     with more notes and events, then fewer uncertain notes, then the earlier view (lead, qa-glyph bar 58)."""
     if _reading(kept.bar) == _reading(other.bar):
-        return kept
+        # ADR 0008: a grace is not part of the reading; the view that confirmed more graces is written
+        graces = [sum(e.grace is not None for e in p.bar.events) for p in (kept, other)]
+        return other if graces[1] > graces[0] else kept
 
     def rank(p: Placed) -> tuple:
-        notes = sum(len(e.notes) for e in p.bar.events)
+        notes = sum(len(e.notes) + (e.grace is not None) for e in p.bar.events)    # a confirmed grace is a note
         return (_fits(p.bar, meter), notes + len(p.bar.events), -_uncertain(p.bar), -p.page.index)
 
     best = max((kept, other), key=rank)

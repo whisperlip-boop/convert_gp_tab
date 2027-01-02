@@ -126,11 +126,14 @@ def text_mask(mask: np.ndarray, systems: list[staff.System], kind: str = "text")
     "names" (the chord pass) blanks that staff only from TEXT_STAFF_MARGIN_S of its spacings above its top line and
     removes the ink joined to it above (stems, beams, note heads): chord names printed over the notation reach into
     its reach (light: their bottoms 2.4-4 spacings above the staff) and stay whole. "fermatas" (read_fermatas) keeps
-    the rows within FERMATA_REACH_S above the TAB's top line, where the fermatas over the TAB sit (light bars 35-36)."""
+    the rows within FERMATA_REACH_S above the TAB's top line, where the fermatas over the TAB sit (light bars 35-36).
+    "hopos" (read_hopos, ADR 0008) keeps, over a TAB-only staff, the rows down to its top line itself (the
+    _without_lines convention): a flat H/P arc whose ends touch that line (marlboro bars 3/7)."""
     out = mask.astype(bool).copy()
     for sy in systems:
         m = layout.TEXT_STAFF_MARGIN_S * sy.s
-        out[max(0, int(sy.string_y[0] - m)):int(np.ceil(sy.string_y[-1] + layout.RHYTHM_BAND_S * sy.s)) + 1] = False
+        edge = int(np.floor(sy.string_y[0])) - 1 if kind == "hopos" and sy.notation is None else int(sy.string_y[0] - m)
+        out[max(0, edge):int(np.ceil(sy.string_y[-1] + layout.RHYTHM_BAND_S * sy.s)) + 1] = False
         if sy.notation is None:
             continue
         top, _, spacing = sy.notation
@@ -880,7 +883,8 @@ def annotate(page, system: staff.System, events: list, polarity: str | None = No
     read_fermatas(mask if system.notation is None else _page_text(page, system, polarity, image, "fermatas"), page,
                   system, events, scale)
     if hopos:
-        read_hopos(mask, page, system, events, scale)
+        read_hopos(mask, page, system, events, scale,
+                   _page_text(page, system, polarity, image, "hopos") if system.notation is None else None)
     return [c for c, _ in chords]
 
 
@@ -909,31 +913,42 @@ def read_fermatas(mask: np.ndarray, page, system: staff.System, events: list, sc
         log.info("%s: fermata over the event at x=%.0f", at, event.x)
 
 
-def read_hopos(mask: np.ndarray, page, system: staff.System, events: list, scale: float = 1.0) -> None:
+def read_hopos(mask: np.ndarray, page, system: staff.System, events: list, scale: float = 1.0,
+               low: np.ndarray | None = None) -> None:
     """Hammer-ons / pull-offs above the TAB (WP8) onto the two notes they join (RawNote.hopo_origin / hopo_dest):
     an arc (HOPO_ARC_W_S x HOPO_ARC_H_S, opening downward) within HOPO_REACH_S above the top line, under a confident
     'H' or 'P' (chord-group reject label) centred over it. Its ends lie within HOPO_END_S of two note events that
     share exactly one string; 'P' needs the second fret lower, 'H' higher. Anything else is a [note] WARNING and not
     converted; an arc with no letter over it between different frets is not written either (it may be a slur or a
-    legato slide): a [note] WARNING."""
+    legato slide): a [note] WARNING.
+
+    `low` (text_mask kind "hopos" of a TAB-only staff, ADR 0008) adds the flat arcs whose ends touch the top line,
+    which the text mask cuts off (_low_arcs). One with an 'H' or 'P' on each side of its centre is a chain over a
+    grace fret (_hopo_chain); one with a centred letter is read as above; one with no letter is skipped (ties sit
+    there too)."""
     s = system.s
     top = system.string_y[0]
     boxes = [b for b in components(mask, s) if top - layout.HOPO_REACH_S * s <= b.y and b.y1 <= top
              and system.x0 <= b.x and b.x1 <= system.x1]
-    letters = []
+    marked = []                     # (box, 'H' | 'P', sure): a chain over a grace needs only one of its two sure
     for b in boxes:
         labels, sure = top_labels(mask[b.y:b.y1, b.x:b.x1].astype(np.uint8), "chord")
-        if sure and labels[0][0] in ("H", "P"):
-            letters.append((b, labels[0][0]))
+        if labels[0][0] in ("H", "P"):
+            marked.append((b, labels[0][0], sure))
+    letters = [(b, t) for b, t, sure in marked if sure]
     notes = sorted((e for e in events if e.kind == "notes" and e.notes), key=lambda e: e.x)
-    for b in boxes:
-        if not (layout.HOPO_ARC_W_S[0] * s <= b.w <= layout.HOPO_ARC_W_S[1] * s
-                and layout.HOPO_ARC_H_S[0] * s <= b.h <= layout.HOPO_ARC_H_S[1] * s
-                and _arc_down(mask[b.y:b.y1, b.x:b.x1])):
-            continue
+    arcs = [b for b in boxes if layout.HOPO_ARC_W_S[0] * s <= b.w <= layout.HOPO_ARC_W_S[1] * s
+            and layout.HOPO_ARC_H_S[0] * s <= b.h <= layout.HOPO_ARC_H_S[1] * s and _arc_down(mask[b.y:b.y1, b.x:b.x1])]
+    lows = _low_arcs(low, system, arcs) if low is not None else []
+    used: set[int] = set()          # letters (id of their box) an arc has taken
+    for k, b in enumerate(arcs + lows):
+        is_low = k >= len(arcs)
         at = where(page.index, page.t0, b.x + b.w / 2, None, scale, _system_no(page, system))
+        if is_low and _hopo_chain(b, marked, used, notes, at, s):
+            continue
         over = [(lb, t) for lb, t in letters if abs(lb.x + lb.w / 2 - (b.x + b.w / 2)) <= layout.HOPO_LETTER_X_S * s
-                and 0 <= b.y - lb.y1 <= layout.HOPO_LETTER_GAP_S * s]
+                and 0 <= b.y - lb.y1 <= layout.HOPO_LETTER_GAP_S * s and not (is_low and id(lb) in used)]
+        used.update(id(lb) for lb, _ in over)
         left = [e for e in notes if abs(e.x - b.x) <= layout.HOPO_END_S * s]
         right = [e for e in notes if abs(e.x - b.x1) <= layout.HOPO_END_S * s]
         if not left or not right:
@@ -951,7 +966,10 @@ def read_hopos(mask: np.ndarray, page, system: staff.System, events: list, scale
         origin = next(n for n in a.notes if n.string == string)
         dest = next(n for n in z.notes if n.string == string)
         if not over:
-            if origin.fret != dest.fret:
+            if is_low:
+                log.debug("%s: low arc between frets %d and %d on string %d without H or P: skipped", at,
+                          origin.fret, dest.fret, string)
+            elif origin.fret != dest.fret:
                 log.warning("%s: [note] arc between frets %d and %d on string %d without H or P; not converted", at,
                             origin.fret, dest.fret, string)
             continue
@@ -963,6 +981,100 @@ def read_hopos(mask: np.ndarray, page, system: staff.System, events: list, scale
         origin.hopo_origin = dest.hopo_dest = True
         log.info("%s: %s %d -> %d on string %d", at, "pull-off" if letter == "P" else "hammer-on", origin.fret,
                  dest.fret, string)
+
+
+def _low_arcs(low: np.ndarray, system: staff.System, arcs: list[Box]) -> list[Box]:
+    """ADR 0008: components of the "hopos" text mask that reach into the band the text mask blanks above the top line,
+    HOPO_ARC_W_S x HOPO_LOW_ARC_H_S, of the _low_arc shape and overlapping no arc of the text mask. Plain connected
+    components: `components` would merge the flat arc, as short as a dot, with the letter over it."""
+    s, top = system.s, system.string_y[0]
+    n, _, st, _ = cv2.connectedComponentsWithStats(low.astype(np.uint8), connectivity=8)
+    out = []
+    for b in (Box(*map(int, st[k, :4])) for k in range(1, n)):
+        if not (top - layout.HOPO_REACH_S * s <= b.y and b.y1 <= top and system.x0 <= b.x and b.x1 <= system.x1
+                and b.y1 > top - layout.TEXT_STAFF_MARGIN_S * s
+                and layout.HOPO_ARC_W_S[0] * s <= b.w <= layout.HOPO_ARC_W_S[1] * s
+                and layout.HOPO_LOW_ARC_H_S[0] * s <= b.h <= layout.HOPO_LOW_ARC_H_S[1] * s):
+            continue
+        if any(b.x < a.x1 and a.x < b.x1 and b.y < a.y1 and a.y < b.y1 for a in arcs):
+            continue
+        if not _low_arc(low[b.y:b.y1, b.x:b.x1]):
+            log.debug("x=%d-%d: low %.2f x %.2f s component is no flat arc", b.x, b.x1, b.w / s, b.h / s)
+            continue
+        out.append(b)
+    return out
+
+
+def _low_arc(crop: np.ndarray) -> bool:
+    """A flat arc whose ends stand on the line (ADR 0008; _arc_down fails on it: its bottom row has ink to 0.3 w):
+    one component; bottom-row ink only within HOPO_LOW_END x its width of each end, at both ends; the top of its
+    middle third at least HOPO_LOW_RISE x its height above the top of each outer tenth."""
+    n, labels, _, _ = cv2.connectedComponentsWithStats(crop.astype(np.uint8), connectivity=8)
+    if n != 2:
+        return False
+    h, w = crop.shape
+    ink = labels == 1
+    cols = np.flatnonzero(ink[-1])
+    end = layout.HOPO_LOW_END * w
+    outer = (cols < end) | (cols >= w - end)
+    if not (outer.all() and (cols < end).any() and (cols >= w - end).any()):
+        return False
+
+    def top_of(a: int, b: int) -> int:
+        rows = np.flatnonzero(ink[:, a:b].any(axis=1))
+        return int(rows[0]) if rows.size else h
+
+    tenth = max(1, round(0.1 * w))
+    middle = top_of(w // 3, int(np.ceil(2 * w / 3)))
+    return min(top_of(0, tenth), top_of(w - tenth, w)) - middle >= layout.HOPO_LOW_RISE * h
+
+
+def _hopo_chain(b: Box, marked: list, used: set[int], notes: list, at: str, s: float) -> bool:
+    """ADR 0008: a low arc with exactly one 'H' / 'P' on each side of its centre (bottom within HOPO_LETTER_GAP_S
+    above the arc, one of the two sure, neither taken by another arc) over origin -> grace fret -> destination: the
+    arc's end notes share one string, the destination event's grace fret (stems.read_graces) is on it between them,
+    and the first letter fits origin -> grace, the second grace -> destination (as read_hopos). Sets the four flags,
+    or gives a [note] WARNING. False when the letters are not there (the arc is not a chain)."""
+    cx = b.x + b.w / 2
+    near = [m for m in marked if id(m[0]) not in used and 0 <= b.y - m[0].y1 <= layout.HOPO_LETTER_GAP_S * s]
+    first = [m for m in near if b.x <= m[0].x + m[0].w / 2 < cx]
+    second = [m for m in near if cx < m[0].x + m[0].w / 2 <= b.x1]
+    if len(first) != 1 or len(second) != 1 or not (first[0][2] or second[0][2]):
+        return False
+    (l1, t1, _), (l2, t2, _) = first[0], second[0]
+    used.update((id(l1), id(l2)))
+    left = [e for e in notes if abs(e.x - b.x) <= layout.HOPO_END_S * s]
+    right = [e for e in notes if abs(e.x - b.x1) <= layout.HOPO_END_S * s]
+    if not left or not right:
+        log.warning("%s: [note] '%s'/'%s' arc without a note at each end; not converted", at, t1, t2)
+        return True
+    a, z = min(left, key=lambda e: abs(e.x - b.x)), min(right, key=lambda e: abs(e.x - b.x1))
+    common = {n.string for n in a.notes} & {n.string for n in z.notes}
+    if a is z or len(common) != 1:
+        log.warning("%s: [note] '%s'/'%s' arc: the notes at its ends share %d strings; not converted", at, t1, t2,
+                    len(common))
+        return True
+    string = common.pop()
+    origin = next(n for n in a.notes if n.string == string)
+    dest = next(n for n in z.notes if n.string == string)
+    grace = z.grace
+    if grace is None or grace.string != string or not a.x < z.grace_x < z.x:
+        log.warning("%s: [note] '%s'/'%s' arc: no small fret between frets %d and %d on string %d; not converted", at,
+                    t1, t2, origin.fret, dest.fret, string)
+        return True
+
+    def fits(letter: str, f0: int, f1: int) -> bool:
+        return (letter == "P") == (f1 < f0) and f1 != f0
+
+    if not (fits(t1, origin.fret, grace.fret) and fits(t2, grace.fret, dest.fret)):
+        log.warning("%s: [note] '%s'/'%s' over frets %d -> %d -> %d on string %d (the letters do not fit the frets); "
+                    "not converted", at, t1, t2, origin.fret, grace.fret, dest.fret, string)
+        return True
+    origin.hopo_origin = grace.hopo_dest = grace.hopo_origin = dest.hopo_dest = True
+    name = {"H": "hammer-on", "P": "pull-off"}
+    log.info("%s: %s/%s %d -> %d -> %d on string %d (grace)", at, name[t1], name[t2], origin.fret, grace.fret,
+             dest.fret, string)
+    return True
 
 
 def _system_no(page, system: staff.System) -> int:

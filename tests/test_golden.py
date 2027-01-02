@@ -43,6 +43,13 @@ def test_bars_off_meter() -> None:
     assert check_video.bars_off_meter(Score("t", 100, (4, 4), [ok, short, ok])) == [2]
 
 
+def test_bars_off_meter_leaves_grace_beats_out() -> None:
+    """ADR 0008: an on-beat grace takes no time: marlboro bar 3's 16th / grace 32nd / 16th still fills the bar."""
+    full = Bar([Beat([Note(4, 0)], 2), Beat([Note(4, 0)], 4), Beat([Note(4, 0)], 16),
+                Beat([Note(4, 1)], 32, grace=True), Beat([Note(4, 0)], 16), Beat([Note(3, 0)], 8)])
+    assert check_video.bars_off_meter(Score("t", 100, (4, 4), [full])) == []
+
+
 def test_summer_matches_golden(scan_result, caplog) -> None:
     """Golden identical; no WARNING repeats (F-73a); the conversion releases every page's arrays (Gate 3 M3) - run on
     page copies, the session scan is shared."""

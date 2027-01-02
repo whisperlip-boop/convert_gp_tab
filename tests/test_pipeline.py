@@ -818,3 +818,17 @@ def test_staff_durations_without_a_time_signature_keep_the_meter_in_spacing_bars
     bars = pipeline._resolve_rhythm([(page, raws)], 1.0, pipeline._Text())
     assert [b.source for b in bars] == ["staff", "staff", "spacing", "spacing", "spacing", "staff"]
     assert [b.time_sig for b in bars] == [(4, 4), (4, 4), (4, 4), (6, 4), (4, 4), (4, 4)]
+
+
+def test_a_hopo_chain_through_a_grace_beat_is_kept(caplog) -> None:
+    """ADR 0008 (marlboro bar 3): 0 [HopoOrigin] -> grace 1 [HopoDestination+HopoOrigin] -> 0 [HopoDestination] is
+    two intact pairs along the string; no WARNING, every flag kept."""
+    from gp8tab.model import Bar, Beat, Note
+    bars = [Bar([Beat([Note(4, 0)], 2), Beat([Note(4, 0)], 8, dots=1), Beat([Note(4, 0, hopo_origin=True)], 16),
+                 Beat([Note(4, 1, hopo_origin=True, hopo_dest=True)], 32, grace=True),
+                 Beat([Note(4, 0, hopo_dest=True)], 16), Beat([Note(3, 0)], 8)])]
+    with caplog.at_level(logging.WARNING, logger="gp8tab.pipeline"):
+        pipeline.resolve_hopos(bars)
+    assert [(n.hopo_origin, n.hopo_dest) for b in bars[0].beats for n in b.notes] == [
+        (False, False), (False, False), (True, False), (True, True), (False, True), (False, False)]
+    assert not caplog.records

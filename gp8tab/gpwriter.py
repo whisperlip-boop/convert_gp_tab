@@ -190,6 +190,8 @@ def _body_xml(score: Score, chord_ids: dict[str, tuple[int, Beat]]) -> str:
                 note_ids.append(str(note_id))
                 note_id += 1
             beats.append(f'<Beat id="{beat_id}">')
+            if beat.grace:
+                beats.append("<GraceNotes>OnBeat</GraceNotes>")     # before Dynamic, as in the user's marlboro file
             beats.append("<Dynamic>MF</Dynamic>")
             beats += [f'<Rhythm ref="{rhythm_id}" />',
                       "<TransposedPitchStemOrientation>Undefined</TransposedPitchStemOrientation>",
@@ -234,7 +236,8 @@ def _fermatas_xml(bar: Bar) -> list[str]:
         if beat.fermata:
             out += ["<Fermata>", "<Type>Medium</Type>", f"<Offset>{onset.numerator}/{onset.denominator}</Offset>",
                     "<Length>0.5</Length>", "</Fermata>"]
-        onset += Fraction(4, beat.value) * DOT_LENGTH[beat.dots]
+        if not beat.grace:                  # an on-beat grace takes no time of its own
+            onset += Fraction(4, beat.value) * DOT_LENGTH[beat.dots]
     return ["<Fermatas>"] + out + ["</Fermatas>"] if out else []
 
 

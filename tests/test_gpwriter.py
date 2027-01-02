@@ -26,7 +26,7 @@ def _score() -> Score:
 
 
 def gpif_bar_sixteenths(root: ET.Element) -> list[float]:
-    """Sum of beat durations (in 16ths) per MasterBar, resolving every id along the way."""
+    """Sum of beat durations (in 16ths, grace beats left out) per MasterBar, resolving every id along the way."""
     bars = {b.get("id"): b for b in root.find("Bars")}
     voices = {v.get("id"): v for v in root.find("Voices")}
     beats = {b.get("id"): b for b in root.find("Beats")}
@@ -40,6 +40,8 @@ def gpif_bar_sixteenths(root: ET.Element) -> list[float]:
             beat = beats[beat_id]
             for note_id in (beat.findtext("Notes") or "").split():
                 assert note_id in notes
+            if beat.findtext("GraceNotes"):
+                continue                        # an on-beat grace takes no time of the bar (ADR 0008)
             rhythm = rhythms[beat.find("Rhythm").get("ref")]
             dur = SIXTEENTHS[rhythm.findtext("NoteValue")]
             dot = rhythm.find("AugmentationDot")
@@ -291,6 +293,36 @@ def test_a_slide_is_written_as_slide_flags_before_string(tmp_path: Path) -> None
     assert len(slid) == 1 and slid[0].findtext(".//Property[@name='Slide']/Flags") == "16"
     assert [p.get("name") for p in slid[0].find("Properties")] == ["ConcertPitch", "Fret", "Midi", "Slide", "String",
                                                                   "TransposedPitch"]
+
+
+def _grace_bar() -> Bar:
+    """marlboro bar 3 beat 4 (ADR 0008): 0 [HopoOrigin] -> grace 1 [Dest+Origin] -> 0 [HopoDestination], then an 8th."""
+    return Bar([Beat([Note(4, 0)], 4), Beat([Note(4, 0)], 4), Beat([Note(4, 0)], 4),
+                Beat([Note(4, 0, hopo_origin=True)], 16),
+                Beat([Note(4, 1, hopo_origin=True, hopo_dest=True)], 32, grace=True),
+                Beat([Note(4, 0, hopo_dest=True)], 16, fermata=True), Beat([Note(3, 0)], 8)])
+
+
+def test_a_grace_beat_is_an_on_beat_32nd_before_dynamic(tmp_path: Path) -> None:
+    """ADR 0008, as in the user's marlboro file bar 3: <GraceNotes>OnBeat</GraceNotes> first in the Beat, a 32nd
+    Rhythm, the note's HopoDestination before HopoOrigin; other beats carry no GraceNotes."""
+    root = ET.fromstring(_gpif(Score("g", 100, (4, 4), [_grace_bar()]), tmp_path))
+    beats = list(root.find("Beats"))
+    assert [b.findtext("GraceNotes") for b in beats] == [None] * 4 + ["OnBeat"] + [None] * 2
+    assert gpif_bar_sixteenths(root) == [16]
+    assert [e.tag for e in beats[4]][:3] == ["GraceNotes", "Dynamic", "Rhythm"]
+    rhythms = {r.get("id"): r.findtext("NoteValue") for r in root.find("Rhythms")}
+    assert rhythms[beats[4].find("Rhythm").get("ref")] == "32nd"
+    note = root.find(f"Notes/Note[@id='{beats[4].findtext('Notes')}']")
+    assert note.findtext(".//Property[@name='Fret']/Fret") == "1"
+    assert [p.get("name") for p in note.find("Properties")] == ["ConcertPitch", "Fret", "HopoDestination",
+                                                               "HopoOrigin", "Midi", "String", "TransposedPitch"]
+
+
+def test_a_grace_beat_adds_nothing_to_a_later_fermatas_offset(tmp_path: Path) -> None:
+    """ADR 0008: the grace takes no time, so the beat after it starts 3 quarters + a 16th into the bar (13/4)."""
+    root = ET.fromstring(_gpif(Score("g", 100, (4, 4), [_grace_bar()]), tmp_path))
+    assert [f.findtext("Offset") for f in root.find("MasterBars/MasterBar/Fermatas")] == ["13/4"]
 
 
 def test_capo_out_of_range_rejected(tmp_path: Path) -> None:

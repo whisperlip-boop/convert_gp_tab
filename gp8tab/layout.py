@@ -397,6 +397,12 @@ HOPO_ARC_H_S = (0.25, 1.0)      # arc height range
 HOPO_LETTER_GAP_S = 1.5         # the letter's bottom is within this above the arc's top, centred within ...
 HOPO_LETTER_X_S = 0.6           # ... this of the arc's centre
 HOPO_END_S = 0.8                # each arc end is within this of the note it joins
+# ... "H P over 0 (1) 0" (ADR 0008; marlboro bars 3/7): a flat arc whose ends touch the top line, a letter on each side
+HOPO_LOW_ARC_H_S = (0.2, 0.6)   # low arc height once the line rows are cut (about 0.29 s)
+HOPO_LOW_END = 0.35             # its bottom row has ink only within this x its width of each end
+HOPO_LOW_RISE = 0.5             # its middle top is at least this x its height above the top of each outer tenth
+GRACE_H_S = (0.45, 0.6)         # small grace fret between two same-string notes (0.53-0.56 s; a full digit >= 0.6)
+GRACE_VALUE = 32                # written as an on-beat 32nd grace (no stem is printed)
 
 # --- Slide into a note (WP8; chauchau: a 0.8 x 0.8 s '/' 1.1 s left of the fret it slides into), in s
 SLIDE_LEN_S = (0.5, 1.6)        # the stroke is this long

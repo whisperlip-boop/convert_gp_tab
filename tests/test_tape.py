@@ -235,6 +235,20 @@ def test_reading_that_lost_a_note_never_wins() -> None:
     assert next(p for p in placed if abs(p.x0 - 1354) < 2).bar is b
 
 
+def test_equal_readings_keep_the_view_with_more_graces(caplog: pytest.LogCaptureFixture) -> None:
+    """ADR 0008 §1.2 step 6: a grace is not part of the reading (no difference, no WARNING); of two equal readings the
+    view that confirmed more graces is written - here only the later one - and the earlier view on a tie."""
+    for later_has_grace in (True, False):
+        pages = _tape()
+        a, b = _same_bar(pages, 1354)
+        if later_has_grace:
+            b.events[1].grace, b.events[1].grace_x = _note(1), b.events[1].x - 3
+        with caplog.at_level(logging.WARNING, logger="gp8tab.tape"):
+            placed = tape.merge(pages)
+        assert next(p for p in placed if abs(p.x0 - 1354) < 2).bar is (b if later_has_grace else a)
+    assert not caplog.records
+
+
 def test_pick_strokes_are_part_of_the_reading(caplog: pytest.LogCaptureFixture) -> None:
     """Lead minor (b): the compared reading includes pick strokes: a stroke read in one view only is a difference."""
     pages = _tape()

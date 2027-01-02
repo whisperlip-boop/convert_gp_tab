@@ -575,6 +575,9 @@ def _beats(raw: RawBar, plan: _Plan, meter: tuple[int, int], span: int, where: s
     for i, (e, n) in enumerate(zip(raw.events, plan.lengths)):
         e.length = n / 2 if n % 2 else n // 2
         if i in merged:
+            if e.grace is not None and e.grace.hopo_dest:
+                log.warning("[note] %s: grace fret %d on string %d at x=%.0f dropped: its note is played with "
+                            "another onset", where, e.grace.fret, 6 - e.grace.string, e.x)
             continue
         items.append((e, n))
         if plan.rest_at == i:
@@ -614,6 +617,10 @@ def _beats(raw: RawBar, plan: _Plan, meter: tuple[int, int], span: int, where: s
                 beats[0].stroke = e.stroke
                 beats[0].brush = e.brush
                 beats[0].fermata = e.fermata
+                if e.grace is not None and e.grace.hopo_dest:   # ADR 0008: a confirmed grace, before its note
+                    g = e.grace
+                    bars[k].append(Beat([Note(g.string, g.fret, hopo_origin=g.hopo_origin, hopo_dest=g.hopo_dest)],
+                                        layout.GRACE_VALUE, grace=True))
             bars[k] += beats
             prev, onset, left = beats, onset + part, left - part
             notes = beats[-1].notes

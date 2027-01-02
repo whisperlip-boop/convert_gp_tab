@@ -96,6 +96,8 @@ class RawEvent:
     brush: str | None = None    # strum arrow drawn in the staff beside the chord: "down" | "up" (stems.strum_arrows)
     fermata: bool = False       # a fermata over it (annotations.read_fermatas)
     hairpin: str | None = None  # "Crescendo" | "Decrescendo": under a hairpin (stems.read_hairpins)
+    grace: RawNote | None = None    # small stemless fret played on-beat just before it (stems.read_graces, ADR 0008)
+    grace_x: float | None = None    # x of the mark the grace was read from (put back as unexplained if unconfirmed)
 
     @property
     def ringed(self) -> bool:

@@ -748,6 +748,27 @@ def test_annotation_warnings_of_a_late_frame_that_differs_are_not_repeated(monke
     assert len([r for r in caplog.records if "unreadable mark" in r.getMessage()]) == 1
 
 
+def test_an_unconfirmed_grace_is_dropped_before_the_late_frame_copies_the_bars() -> None:
+    """cr-grace major: a grace candidate no H/P arc confirmed must not survive in the late-frame copies (text.late,
+    written for the later repeats): _annotate settles each page before _late_bars copies it. The copy keeps the
+    candidate's mark unexplained, as the first play does."""
+    from gp8tab import pipeline
+    from gp8tab.recognize import RawBar, RawEvent, RawNote
+    page = _page(_staff_page(text="Am"), "dark", late_image=_staff_page(text="G7"), repeat=2, text_change=48)
+    annotations.clear_caches()
+    a, b = page.systems[0].bars[0]
+    events = [RawEvent(a + 30.0, "notes", [RawNote(4, 0, False, False, None)]),
+              RawEvent(a + 70.0, "notes", [RawNote(4, 0, False, False, None)])]
+    events[1].grace, events[1].grace_x = RawNote(4, 1, False, False, None), a + 50.0
+    per = [[RawBar(0, 0, 0, a, b, events, [], [a + 50.0])]]
+    scan = SimpleNamespace(profile=SimpleNamespace(polarity="dark"), fps=24.0, pages=[page], tape=False)
+    text = pipeline._Text()
+    pipeline._annotate(scan, [(page, [], per)], 1.0, text)
+    copy = text.late[0][0]
+    assert [e.grace for e in copy.events] == [None, None] and copy.unexplained == [a + 50.0]
+    assert [e.grace for e in per[0][0].events] == [None, None] and per[0][0].unexplained == [a + 50.0]
+
+
 # --- P2-4: marlboro's printed tempo (docs/p2-marlboro-text.md) ------------------------------------------------------
 MARLBORO = ROOT / "sample_data" / "tuki. - マルボロ.mp4"
 
@@ -1220,3 +1241,150 @@ def test_metronome_mark_out_of_range_is_warned_as_such(digits: list, value: str,
         meta = _meta_of([[_NOTE, _EQ] + chars], monkeypatch)
     warned = [r.getMessage() for r in caplog.records]
     assert meta.tempo is None and len(warned) == 1 and f"{value} is out of range" in warned[0]
+
+
+# --- ADR 0008: "H P over 0 (1) 0" - a flat arc on the top line, a letter on each side, over a grace fret -----------
+
+# marlboro bar 3, view 1 (analysis/hp_marlboro/arc_rows.txt, native px, s = 17): the arc's rows +0.35 .. +0.06 s
+_LOW_ARC = ["....................##....................",
+            ".............###############..............",
+            "..........######################..........",
+            "........##########################........",
+            ".......#########..........#########.......",
+            "......######..................#######....."]
+
+
+def _low_arc_page(letters: tuple[tuple[str, bool], ...] | None, monkeypatch, s: float = 17.0,
+                  xs: tuple[int, ...] = (490, 508)) -> tuple[np.ndarray, np.ndarray, staff.System, SimpleNamespace]:
+    """A TAB (s = 17, top line rows 200-201) with the marlboro arc right above the top line from x 480 and, per
+    letter, a block 12 px tall 12 px above the arc that top_labels reads as (letter, sure): the first left of the arc's
+    centre, the second right of it, or at `xs` (forced, as in _hopo_page). Returns the "text" mask, the "hopos" mask, the system,
+    the page."""
+    raw = np.zeros((400, 1000), np.uint8)
+    for k in range(6):
+        raw[200 + 17 * k:202 + 17 * k, 50:950] = 1
+    for r, row in enumerate(_LOW_ARC):
+        raw[194 + r, 480:480 + len(row)] = [c == "#" for c in row]
+    shapes = {}
+    for (letter, sure), x, w in zip(letters or (), xs, (8, 7)):
+        raw[170:182, x:x + w] = 1
+        shapes[(12, w)] = ([(letter, 0.9 if sure else 0.6), ("F", 0.5)], sure)
+    real = annotations.top_labels
+    monkeypatch.setattr(annotations, "top_labels",
+                        lambda crop, group: shapes[crop.shape] if group == "chord" and crop.shape in shapes
+                        else real(crop, group))
+    sy = staff.System([200.5 + 17 * k for k in range(6)], s, 50, 950, [(50, 950)], None, [(48, 50), (950, 952)], [1])
+    page = SimpleNamespace(index=0, t0=0.0, systems=[sy])
+    return annotations.text_mask(raw, [sy]), annotations.text_mask(raw, [sy], "hopos"), sy, page
+
+
+def _grace_events(frets: tuple[int, int, int] = (0, 1, 0), grace: bool = True) -> list:
+    """origin (GP string 4) at the arc's left end, the destination at its right end with the grace fret between."""
+    events = [recognize.RawEvent(x, "notes", [recognize.RawNote(4, f, False, False, None)])
+              for x, f in ((440.0, 2), (490.0, frets[0]), (514.0, frets[2]), (560.0, 0))]
+    if grace:
+        events[2].grace, events[2].grace_x = recognize.RawNote(4, frets[1], False, False, None), 502.0
+    return events
+
+
+def _flags(events: list) -> list:
+    return [(n.hopo_origin, n.hopo_dest) for e in events for n in e.notes + ([e.grace] if e.grace else [])]
+
+
+def test_the_hopos_mask_keeps_the_rows_down_to_a_tab_only_top_line(monkeypatch) -> None:
+    """ADR 0008 §1.2 step 3: over a TAB-only staff the "hopos" mask keeps the flat arc (rows above the top line's own
+    rows) that the text mask blanks; over a 5-line staff it equals the text mask."""
+    text, hopos, sy, _ = _low_arc_page(None, monkeypatch)
+    arc = (slice(194, 199), slice(480, 522))
+    assert not text[arc].any() and hopos[arc].any() and not hopos[199:].any()
+    img = _notation_page("D7")
+    nsy = staff.find_systems(img, "dark")[0]
+    raw = ink.ink_mask(img, "dark", nsy.s)
+    assert np.array_equal(annotations.text_mask(raw, [nsy], "hopos"), annotations.text_mask(raw, [nsy]))
+
+
+def test_low_arc_accepts_the_marlboro_arc_and_rejects_other_shapes() -> None:
+    """ADR 0008: the flat arc (bottom-row ink only at the ends, middle well above the ends) passes; a bar, an arc
+    with ink under its middle, and two pieces do not."""
+    arc = np.array([[c == "#" for c in row] for row in _LOW_ARC[:5]])[:, 7:36]
+    assert annotations._low_arc(arc)
+    assert not annotations._low_arc(np.ones((5, 30), bool))
+    filled = arc.copy()
+    filled[-1, 10:20] = True
+    assert not annotations._low_arc(filled)
+    split = arc.copy()
+    split[:, 14:16] = False
+    assert not annotations._low_arc(split)
+
+
+@pytest.mark.parametrize("sure", [(True, True), (False, True), (True, False)])
+def test_h_and_p_over_a_low_arc_chain_origin_grace_and_destination(sure, monkeypatch, caplog) -> None:
+    """ADR 0008 (marlboro bars 3/7): 'H' left and 'P' right over a flat arc on the top line, 0 -> grace 1 -> 0: origin
+    HopoOrigin, grace HopoDestination + HopoOrigin, destination HopoDestination; one of the letters may be unsure."""
+    text, hopos, sy, page = _low_arc_page((("H", sure[0]), ("P", sure[1])), monkeypatch)
+    events = _grace_events()
+    with caplog.at_level(logging.INFO, logger="gp8tab.annotations"):
+        annotations.read_hopos(text, page, sy, events, low=hopos)
+    assert _flags(events) == [(False, False), (True, False), (False, True), (True, True), (False, False)]
+    assert any("hammer-on/pull-off 0 -> 1 -> 0 on string 4 (grace)" in r.getMessage() for r in caplog.records)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_a_low_arc_is_read_only_with_the_hopos_mask(monkeypatch) -> None:
+    """Without the "hopos" mask (a staff with notation: read_hopos gets none) the flat arc is not seen."""
+    text, _, sy, page = _low_arc_page((("H", True), ("P", True)), monkeypatch)
+    events = _grace_events()
+    annotations.read_hopos(text, page, sy, events)
+    assert not any(any(f) for f in _flags(events))
+
+
+@pytest.mark.parametrize("letters, frets, grace, message", [
+    ((("H", True), ("P", True)), (0, 1, 0), False, "'H'/'P' arc: no small fret between frets 0 and 0 on string 4"),
+    ((("P", True), ("H", True)), (0, 1, 0), True, "'P'/'H' over frets 0 -> 1 -> 0 on string 4 (the letters do not "
+                                                  "fit the frets)"),
+    ((("H", True), ("H", True)), (0, 1, 0), True, "'H'/'H' over frets 0 -> 1 -> 0 on string 4"),
+    ((("H", True), ("P", True)), (0, 0, 0), True, "'H'/'P' over frets 0 -> 0 -> 0 on string 4")])
+def test_a_low_arc_chain_that_does_not_fit_is_warned_and_not_written(letters, frets, grace, message, monkeypatch,
+                                                                     caplog) -> None:
+    """ADR 0008 §1.4: arc + letters without a grace fret, or letters that do not fit the fret steps (equal frets within
+    a step included): a [note] WARNING, no flag (the settle step then restores today's output)."""
+    text, hopos, sy, page = _low_arc_page(letters, monkeypatch)
+    events = _grace_events(frets, grace)
+    with caplog.at_level(logging.WARNING, logger="gp8tab.annotations"):
+        annotations.read_hopos(text, page, sy, events, low=hopos)
+    assert not any(any(f) for f in _flags(events))
+    said = [r.getMessage() for r in caplog.records]
+    assert len(said) == 1 and message in said[0] and "[note]" in said[0] and said[0].endswith("not converted"), said
+
+
+@pytest.mark.parametrize("letters", [None, (("H", False), ("P", False))])
+def test_a_low_arc_without_sure_letters_is_skipped_silently(letters, monkeypatch, caplog) -> None:
+    """ADR 0008: a flat arc on the top line with no letter (a tie) or only unsure ones is skipped at DEBUG - never the
+    "without H or P" WARNING - and writes nothing."""
+    text, hopos, sy, page = _low_arc_page(letters, monkeypatch)
+    events = _grace_events((0, 1, 2))
+    with caplog.at_level(logging.WARNING, logger="gp8tab.annotations"):
+        annotations.read_hopos(text, page, sy, events, low=hopos)
+    assert not any(any(f) for f in _flags(events)) and not caplog.records
+
+
+def test_one_letter_centred_over_a_low_arc_joins_its_two_notes(monkeypatch, caplog) -> None:
+    """ADR 0008 (the path that gave marlboro bar 56 its pull-off): a flat arc on the top line with one sure 'P'
+    centred over it is read as today's single-letter arc: 1 -> 0 on its string, no grace involved."""
+    text, hopos, sy, page = _low_arc_page((("P", True),), monkeypatch, xs=(497,))
+    events = _grace_events((1, 1, 0), grace=False)
+    with caplog.at_level(logging.INFO, logger="gp8tab.annotations"):
+        annotations.read_hopos(text, page, sy, events, low=hopos)
+    assert _flags(events) == [(False, False), (True, False), (False, True), (False, False)]
+    assert any("pull-off 1 -> 0 on string 4" in r.getMessage() for r in caplog.records)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_low_arcs_needs_the_blanked_band_and_no_text_mask_arc(monkeypatch) -> None:
+    """ADR 0008 (deviation 2): a flat arc is a low arc only if it reaches into the rows the text mask blanks above the
+    top line, and overlaps no arc the text mask already shows."""
+    _, hopos, sy, _ = _low_arc_page(None, monkeypatch)
+    found = annotations._low_arcs(hopos, sy, [])
+    assert len(found) == 1 and (found[0].x, found[0].y1) == (487, 199)
+    assert annotations._low_arcs(np.roll(hopos, -12, axis=0), sy, []) == []          # wholly above the band
+    assert annotations._low_arcs(hopos, sy, [annotations.Box(495, 190, 20, 6)]) == []   # a text-mask arc over it

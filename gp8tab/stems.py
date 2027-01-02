@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from . import glyphs, ink, layout
-from .recognize import NOTE_LABELS, FretGlyph, RawBar, RawEvent, RhythmMark, SystemRead
+from .recognize import DIGIT_LABELS, NOTE_LABELS, FretGlyph, RawBar, RawEvent, RawNote, RhythmMark, SystemRead
 from .staff import System
 
 log = logging.getLogger(__name__)
@@ -1013,6 +1013,49 @@ def read_slides(read: SystemRead, bars: list[RawBar], mask: np.ndarray) -> None:
             note.slide = flags
             bar.unexplained = [x for x in bar.unexplained if not x0 <= x <= x1]
             log.info("%s: slide into fret %d on string %d (flags %d)", read.at(cx), note.fret, string, flags)
+
+
+def read_graces(read: SystemRead, bars: list[RawBar], mask: np.ndarray) -> None:
+    """ADR 0008: an unexplained mark (unmerged: the arc end beside it would join it) that is a small fret - GRACE_H_S
+    tall, a digit wide, centred on a line, between two notes events on that string with no event between them, read
+    as a confident digit with the staff lines removed - becomes RawEvent.grace of the event right of it. It is a
+    candidate only and stays in `unexplained`: pipeline._settle_graces takes it out once an H/P arc confirms it
+    (annotations.read_hopos), else drops the candidate. Each decision is logged at DEBUG."""
+    system = read.system
+    s = system.s
+    ys = system.string_y
+    pad = int(layout.LINE_REMOVE_S * s) + 2      # room for a whole line run, so _without_lines sees it as a line
+    for bar in bars:
+        events = sorted(bar.events, key=lambda e: e.x)
+        for cx, cy, w, h in read.marks:
+            if cx not in bar.unexplained:
+                continue
+            if not (layout.GRACE_H_S[0] * s <= h <= layout.GRACE_H_S[1] * s and w <= layout.DIGIT_MAX_W_S * s):
+                continue
+            line = int(np.argmin([abs(cy - y) for y in ys]))
+            if abs(cy - ys[line]) > layout.LINE_DIST_S * s:
+                continue
+            string = len(ys) - 1 - line                 # GP numbering: the top line is string 5
+            left = [e for e in events if e.x < cx]
+            right = [e for e in events if e.x > cx]
+            if not (left and right and all(e.kind == "notes" and any(n.string == string for n in e.notes)
+                                           for e in (left[-1], right[0]))):
+                log.debug("%s: small mark at x=%.0f has no note on its string right before and after it",
+                          read.at(cx, line), cx)
+                continue
+            event = right[0]
+            x0, y0 = int(round(cx - w / 2)), int(round(cy - h / 2))
+            a, b = max(0, x0 - pad), max(0, y0 - 1)
+            clean = _without_lines(mask[b:y0 + h + 1, a:x0 + w + pad], s)[y0 - b:y0 - b + h, x0 - a:x0 - a + w]
+            m = glyphs.match(clean.astype(np.uint8), "fret")
+            if event.grace is not None or not (m.confident and m.label in DIGIT_LABELS):
+                log.debug("%s: small mark at x=%.0f is no grace fret (read '%s' %.2f%s)", read.at(cx, line), cx,
+                          m.label, m.score, ", its note has one" if event.grace is not None else "")
+                continue
+            event.grace = RawNote(string, int(m.label), False, False, m)
+            event.grace_x = cx
+            log.debug("%s: grace fret %s on string %d before x=%.0f (candidate)", read.at(cx, line), m.label,
+                      6 - string, event.x)
 
 
 def _slide_flags(mask: np.ndarray, x0: int, y0: int, x1: int, y1: int, ys: list[float], s: float) -> tuple[int, str]:

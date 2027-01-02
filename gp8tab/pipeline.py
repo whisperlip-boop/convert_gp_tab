@@ -877,9 +877,31 @@ def _recognize(scan: video.VideoScan, progress: Progress, text: "_Text | None" =
         _annotate(scan, finals, scale, text)
     finally:
         annotations.clear_caches()          # the caches hold page images
+    for _, reads, per in finals:            # after the H/P arcs: a confirmed grace fret is no unexplained mark
+        for read, bars in zip(reads, per):
+            recognize.warn_marks(read, bars)
     if release:
         _release(scan, "text")
     return [(page, [b for system_bars in per for b in system_bars]) for page, _, per in finals]
+
+
+def _settle_graces(finals: list[tuple[video.Page, list[recognize.SystemRead], list[list[recognize.RawBar]]]]) -> None:
+    """ADR 0008: a grace fret candidate (stems.read_graces, its mark left in `unexplained`) that an H/P arc confirmed
+    (RawNote.hopo_dest set by annotations.read_hopos) is explained: one occurrence of its x leaves `unexplained`. Any
+    other is no grace: the event is as read before. Run per page right after annotate_page, before _late_bars copies
+    the bars (the late copies must not keep an unconfirmed grace)."""
+    for _, _, per in finals:
+        for bars in per:
+            for bar in bars:
+                for e in bar.events:
+                    if e.grace is None:
+                        continue
+                    if e.grace.hopo_dest:
+                        bar.unexplained.remove(e.grace_x)
+                        continue
+                    log.debug("x=%.0f: grace fret %d not confirmed by an H/P arc; left unexplained", e.grace_x,
+                              e.grace.fret)
+                    e.grace = e.grace_x = None
 
 
 def _recognize_tape(scan: video.VideoScan, progress: Progress, text: "_Text",
@@ -1091,6 +1113,7 @@ def _annotate_pages(scan: video.VideoScan, finals: list, scale: float, text: _Te
     for page, _, per in finals:
         got = annotations.annotate_page(page, [[e for b in system_bars for e in b.events] for system_bars in per],
                                         polarity, scan.fps, scale, style)
+        _settle_graces([(page, None, per)])     # before _late_bars copies the bars
         _attach_chords(page, per, got.chords, scale)
         chords += [c for system_chords in got.chords for c in system_chords]
         text.cut += [(page.index, x, n) for x, n in got.cut]
@@ -1304,7 +1327,7 @@ def _rhythm_marks(finals: list[tuple[video.Page, list[recognize.SystemRead], lis
             stems.strum_arrows(read, bars, page.ink)
             stems.read_hairpins(read, bars, page.ink)
             stems.read_slides(read, bars, page.ink)
-            recognize.warn_marks(read, bars)
+            stems.read_graces(read, bars, page.ink)     # candidates; confirmed by read_hopos or settled back
     events = [e for _, _, per in finals for bars in per for bar in bars for e in bar.events]
     kinds = Counter(e.kind for e in events)
     log.info("Rhythm marks: %d events, %d with a value; %d rests, %d slashes (%d muted), %d stem-only ties",
