@@ -406,9 +406,11 @@ SLIDE_X_S = 1.5                 # the note it slides into is within this right o
 
 # --- Strum / arpeggio arrow drawn inside the TAB staff (WP7, chauchau bar 120), in the TAB's string spacing s
 ARROW_STRINGS = 4               # its line crosses at least this many string lines (3 gaps; a '1' or a tie is shorter)
-ARROW_OUT_S = 1.2               # ... ends within this of the outer lines (a stem runs on below: chauchau 2+ s)
+ARROW_OUT_S = 1.6               # ... ends within this of the outer lines (marlboro head tip 1.33 s; a stem runs on: 2+ s)
 ARROW_LEAVE_S = 0.2             # ... and passes the top or bottom line by at least this at one end (a barline does not)
 ARROW_HEAD_S = 1.2              # the head is looked for in the rows this close to an end (chauchau head 0.75 s tall)
 ARROW_HEAD_W_S = (0.45, 1.0)    # a head row is this wide (chauchau 0.67 s; a beam or a digit touching it is wider)
+ARROW_LINE_S = 0.08             # string-line rows this close to a line are skipped in an end (marlboro lines 0.13 s thick)
+ARROW_SHAFT_W_S = 0.3           # ... and its shaft is at most this wide (marlboro 0.16-0.22 s; a wavy arpeggio line 0.36 s)
 ARROW_X_S = 1.5                 # the chord it strums starts within this to its right (chauchau 0.8 s)
 

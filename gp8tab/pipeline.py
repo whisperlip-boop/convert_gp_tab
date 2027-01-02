@@ -1090,7 +1090,7 @@ def _annotate_pages(scan: video.VideoScan, finals: list, scale: float, text: _Te
     numbers: list[dict] = []
     for page, _, per in finals:
         got = annotations.annotate_page(page, [[e for b in system_bars for e in b.events] for system_bars in per],
-                                        polarity, scan.fps, scale, style, hopos=not scan.tape)
+                                        polarity, scan.fps, scale, style)
         _attach_chords(page, per, got.chords, scale)
         chords += [c for system_chords in got.chords for c in system_chords]
         text.cut += [(page.index, x, n) for x, n in got.cut]

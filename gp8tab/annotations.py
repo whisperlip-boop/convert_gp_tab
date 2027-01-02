@@ -863,7 +863,7 @@ def annotate(page, system: staff.System, events: list, polarity: str | None = No
     Args:
         cut: Receives (x of the first unread mark, count) when the system's chord line is clipped by the frame top;
             the caller reports it (WP7: one notice per video). Logged at INFO here.
-        hopos: Read H / P arcs (read_hopos); off in tape mode, whose technique letters stay one notice (README).
+        hopos: Read H / P arcs (read_hopos); on for every video, tape mode included.
 
     Returns:
         The system's chord names; the events' `stroke` is set from marks of `style`.

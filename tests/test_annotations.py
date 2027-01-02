@@ -970,9 +970,8 @@ def test_the_late_frame_does_not_read_h_and_p_arcs(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("hopos", [True, False])
-def test_tape_mode_leaves_h_and_p_arcs_unconverted(hopos: bool, monkeypatch) -> None:
-    """WP8: annotate reads H / P arcs only with hopos (the pipeline passes not scan.tape): in tape mode the technique
-    letters stay the one 'not converted' notice the README describes."""
+def test_h_and_p_arcs_are_read_only_with_hopos(hopos: bool, monkeypatch) -> None:
+    """WP8: annotate reads H / P arcs only with hopos (the pipeline always passes it, tape mode included)."""
     mask, sy, page = _hopo_page("P", monkeypatch)
     monkeypatch.setattr(annotations, "_page_text", lambda *a, **k: mask)
     monkeypatch.setattr(annotations, "_chord_read", lambda *a, **k: ([], None))

@@ -990,6 +990,50 @@ def test_a_line_starting_far_above_the_staff_is_no_arrow() -> None:
     assert events[0].brush is None
 
 
+def test_an_arrow_head_wholly_above_the_staff_is_read() -> None:
+    """Marlboro: the head sits above the top line, its tip 1.3 s above it (more than the old 1.2 s gate)."""
+    mask, sy = _arrow_staff("top", out=26)
+    events, bars = _arrow_events([316.0])
+    stems.strum_arrows(_arrow_read(sy), bars, mask)
+    assert events[0].brush == "down"
+
+
+def test_an_arrow_head_on_a_thick_string_line_is_read() -> None:
+    """Marlboro (s = 32): string lines 5 px thick (ys on the centre row), the head overlaps the top line and the tail
+    ends below the bottom line; the line's outer rows are 2 px from ys, beyond the old literal 1.5 px skip."""
+    s, ys = 32, [100 + 32 * k for k in range(6)]
+    mask = np.zeros((420, 700), np.uint8)
+    for y in ys:
+        mask[y - 2:y + 3, 50:650] = 1
+    x, a, b = 300, ys[0] - 10, ys[-1] + 13
+    mask[a:b, x - 3:x + 3] = 1
+    for r in range(27):
+        half = 3 + r * 7 // 26
+        mask[a + r, x - half:x + half + 1] = 1
+    sy = staff.System([float(y) for y in ys], float(s), 50, 650, [(50, 200), (203, 650)], None,
+                      [(48, 50), (200, 203), (650, 652)], [1, 1])
+    events, bars = _arrow_events([330.0])
+    stems.strum_arrows(_arrow_read(sy), bars, mask.astype(bool))
+    assert events[0].brush == "down"
+
+
+def test_a_wavy_arpeggio_line_is_warned_and_not_a_brush(caplog) -> None:
+    """I See The Light: a zigzag line (runs 0.36 s wide) with an arrowhead is an arpeggio line, not a straight strum
+    arrow: a [note] WARNING, no Brush."""
+    mask, sy = _arrow_staff("top")
+    a, b = 100 - 8, 200 + 12
+    mask[a + 15:b, 290:312] = False
+    for i, r in enumerate(range(a + 15, b)):
+        off = (0, 2, 4, 2)[i % 4]
+        mask[r, 294 + off:301 + off] = True
+    events, bars = _arrow_events([316.0])
+    with caplog.at_level(logging.WARNING, logger="gp8tab.stems"):
+        stems.strum_arrows(_arrow_read(sy), bars, mask)
+    assert events[0].brush is None
+    assert [r.getMessage() for r in caplog.records] == ["x=300: [note] wavy line across the staff (arpeggio arrow?) "
+                                                         "not converted"]
+
+
 # --- WP8: hairpins under the TAB (chauchau bars 16/40/56) ------------------------------------------------------------
 
 

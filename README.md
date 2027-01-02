@@ -59,10 +59,9 @@ distributed.
   joined by their positions on the tape (tape mode). A bar seen whole in two views is read twice and the readings are
   compared. Without a typed or printed tempo, the tempo is estimated from the cursor's speed (reported).
 - Notes drawn inside a ring (long notes) by the ring rules.
-- A slide into a note ('/' before the fret), hammer-ons and pull-offs marked with H or P over an arc (not in tape
-  mode), fermatas over and hairpins under the TAB. Checked on two videos (slides from below, pull-offs, crescendos,
-  fermatas on first and later beats); slides from above, hammer-ons and decrescendos are tested only on synthetic
-  images. A hairpin continued onto the next system, or a hammer-on / pull-off the rhythm cannot keep as a pair, is
+- A slide into a note ('/' before the fret), hammer-ons and pull-offs marked with H or P over an arc, fermatas over and hairpins
+  under the TAB. Checked on two videos (slides from below, pull-offs, crescendos, fermatas on first and later
+  beats); slides from above, hammer-ons and decrescendos are tested only on synthetic images. A hairpin continued onto the next system, or a hammer-on / pull-off the rhythm cannot keep as a pair, is
   listed to check, not converted.
 
 ## What is not converted

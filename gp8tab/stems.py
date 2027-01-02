@@ -815,6 +815,9 @@ def strum_arrows(read: SystemRead, bars: list[RawBar], mask: np.ndarray) -> None
             log.warning("%s: [note] vertical line across the staff (strum arrow?) without one clear arrowhead "
                         "(ends: %s); not converted", read.at(x), ", ".join(ends))
             continue
+        if _arrow_shaft_width(band, ly, lh, lx, lw, ys, y0, s) > layout.ARROW_SHAFT_W_S * s:
+            log.warning("%s: [note] wavy line across the staff (arpeggio arrow?) not converted", read.at(x))
+            continue
         brush = "down" if ends[0] == "head" else "up"
         right = [e for e in events if e.kind == "notes" and len(e.notes) >= 2 and 0 < e.x - x <= layout.ARROW_X_S * s]
         if not right:
@@ -825,6 +828,23 @@ def strum_arrows(read: SystemRead, bars: list[RawBar], mask: np.ndarray) -> None
         log.info("%s: strum arrow '%s' on the chord at x=%.0f", read.at(x), brush, event.x)
 
 
+def _arrow_shaft_width(band: np.ndarray, ly: int, lh: int, lx: int, lw: int, ys: list[float], y0: int,
+                       s: float) -> float:
+    """Median width of the ink run through the line over its rows (string-line rows left out): a straight shaft is
+    thin, a wavy arpeggio line is wider (it zigzags)."""
+    widths = []
+    for r in range(ly, ly + lh):
+        if any(abs(r + y0 - y) <= layout.ARROW_LINE_S * s for y in ys) or not band[r, lx:lx + lw].any():
+            continue
+        c0, c1 = lx, lx + lw
+        while c0 > 0 and band[r, c0 - 1]:
+            c0 -= 1
+        while c1 < band.shape[1] and band[r, c1]:
+            c1 += 1
+        widths.append(c1 - c0)
+    return float(np.median(widths)) if widths else 0.0
+
+
 def _arrow_end(band: np.ndarray, row: int, lx: int, lw: int, ys: list[float], y0: int, s: float, step: int) -> str:
     """One end of a vertical line (its end row, `step` +1 = going down from the top end): "head" when the ink run
     through the line is ARROW_HEAD_W_S wide in the rows near the end and narrower at the tip, "tail" when no row is
@@ -832,7 +852,7 @@ def _arrow_end(band: np.ndarray, row: int, lx: int, lw: int, ys: list[float], y0
     row of ink)."""
     widths = []
     for r in range(row, row + step * int(np.ceil(layout.ARROW_HEAD_S * s)), step):
-        if not 0 <= r < band.shape[0] or any(abs(r + y0 - y) <= 1.5 for y in ys):
+        if not 0 <= r < band.shape[0] or any(abs(r + y0 - y) <= layout.ARROW_LINE_S * s for y in ys):
             continue
         line = band[r]
         c0, c1 = lx, lx + lw
